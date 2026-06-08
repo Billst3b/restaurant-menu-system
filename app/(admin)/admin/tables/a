@@ -1,0 +1,4800 @@
+"use server";
+// =============================================================================
+// app/(admin)/admin/menu/actions.ts
+// Server Actions para gestão do cardápio
+// =============================================================================
+
+import { prisma } from "@/lib/prisma";
+import { requireAdmin } from "@/lib/auth";
+import { createAdminClient } from "@/lib/supabase/server";
+import { revalidatePath } from "next/cache";
+
+const REVALIDATE = () => revalidatePath("/admin/menu");
+
+// ─── CATEGORIAS ───────────────────────────────────────────────────────────────
+
+export async function createCategory(data: {
+  restaurantId: string;
+  name: string;
+  description?: string;
+  imageUrl?: string;
+  position: number;
+}) {
+  await requireAdmin();
+  await prisma.menuCategory.create({ data });
+  REVALIDATE();
+}
+
+export async function updateCategory(
+  id: string,
+  data: { name?: string; description?: string; imageUrl?: string; isActive?: boolean; position?: number }
+) {
+  await requireAdmin();
+  await prisma.menuCategory.update({ where: { id }, data });
+  REVALIDATE();
+}
+
+export async function deleteCategory(id: string) {
+  await requireAdmin();
+  await prisma.menuCategory.delete({ where: { id } });
+  REVALIDATE();
+}
+
+// ─── ITENS DO CARDÁPIO ────────────────────────────────────────────────────────
+
+export async function createMenuItem(formData: FormData) {
+  await requireAdmin();
+
+  const name        = formData.get("name") as string;
+  const description = formData.get("description") as string | null;
+  const price       = parseFloat(formData.get("price") as string);
+  const categoryId  = formData.get("categoryId") as string;
+  const position    = parseInt(formData.get("position") as string) || 0;
+  const imageFile   = formData.get("image") as File | null;
+
+  // Flags dietéticas
+  const containsPork    = formData.get("containsPork") === "on";
+  const containsGluten  = formData.get("containsGluten") === "on";
+  const containsDairy   = formData.get("containsDairy") === "on";
+  const containsSeafood = formData.get("containsSeafood") === "on";
+  const containsNuts    = formData.get("containsNuts") === "on";
+  const isVegetarian    = formData.get("isVegetarian") === "on";
+  const isVegan         = formData.get("isVegan") === "on";
+  const isSpicy         = formData.get("isSpicy") === "on";
+  const trackStock      = formData.get("trackStock") === "on";
+  const stockQty        = parseInt(formData.get("stockQty") as string) || 0;
+
+  // Upload de imagem para Supabase Storage
+  let imageUrl: string | null = null;
+  if (imageFile && imageFile.size > 0) {
+    const supabase = createAdminClient();
+    const ext = imageFile.name.split(".").pop();
+    const path = `menu-items/${Date.now()}.${ext}`;
+    const { error: uploadError } = await supabase.storage
+      .from("project-files")
+      .upload(path, imageFile, { contentType: imageFile.type });
+
+    if (!uploadError) {
+      const { data: urlData } = supabase.storage
+        .from("project-files")
+        .getPublicUrl(path);
+      imageUrl = urlData.publicUrl;
+    }
+  }
+
+  // Ingredientes seleccionados
+  const ingredientIds = formData.getAll("ingredientIds") as string[];
+  const removableIds  = new Set(formData.getAll("removableIds") as string[]);
+
+  await prisma.$transaction(async (tx) => {
+    // Criar item
+    const item = await tx.menuItem.create({
+      data: {
+        categoryId, name, description, price, imageUrl, position,
+        containsPork, containsGluten, containsDairy, containsSeafood,
+        containsNuts, isVegetarian, isVegan, isSpicy,
+      },
+    });
+
+    // Ingredientes
+    for (const ingId of ingredientIds) {
+      await tx.menuItemIngredient.create({
+        data: {
+          menuItemId: item.id,
+          ingredientId: ingId,
+          isRemovable: removableIds.has(ingId),
+        },
+      });
+    }
+
+    // Stock
+    await tx.stock.create({
+      data: {
+        menuItemId: item.id,
+        quantity: stockQty,
+        trackStock,
+      },
+    });
+  });
+
+  REVALIDATE();
+}
+
+export async function updateMenuItem(
+  id: string,
+  data: {
+    name?: string;
+    description?: string;
+    price?: number;
+    isActive?: boolean;
+    containsPork?: boolean;
+    containsGluten?: boolean;
+    containsDairy?: boolean;
+    containsSeafood?: boolean;
+    isVegetarian?: boolean;
+    isVegan?: boolean;
+    isSpicy?: boolean;
+  }
+) {
+  await requireAdmin();
+  await prisma.menuItem.update({ where: { id }, data });
+  REVALIDATE();
+}
+
+export async function deleteMenuItem(id: string) {
+  await requireAdmin();
+  // Remove imagem do Storage se existir
+  const item = await prisma.menuItem.findUnique({ where: { id } });
+  if (item?.imageUrl) {
+    const supabase = createAdminClient();
+    const path = item.imageUrl.split("/restaurant-assets/")[1];
+    if (path) {
+      await supabase.storage.from("restaurant-assets").remove([path]);
+    }
+  }
+  await prisma.menuItem.delete({ where: { id } });
+  REVALIDATE();
+}
+
+// ─── STOCK ───────────────────────────────────────────────────────────────────
+
+export async function updateStock(menuItemId: string, quantity: number) {
+  await requireAdmin();
+  await prisma.stock.upsert({
+    where: { menuItemId },
+    update: { quantity },
+    create: { menuItemId, quantity, trackStock: true },
+  });
+  REVALIDATE();
+  revalidatePath(`/menu`); // invalida caches do menu público
+}
+
+// ─── INGREDIENTES ─────────────────────────────────────────────────────────────
+
+export async function createIngredient(data: { name: string; imageUrl?: string }) {
+  await requireAdmin();
+  await prisma.ingredient.upsert({
+    where: { name: data.name },
+    update: {},
+    create: data,
+  });
+  REVALIDATE();
+}
+
+// ─── SUBSTITUIÇÕES ────────────────────────────────────────────────────────────
+
+export async function upsertSubstitution(data: {
+  menuItemId: string;
+  ingredientId: string;
+  substituteId: string;
+  extraCost?: number;
+}) {
+  await requireAdmin();
+  await prisma.substitutionOption.create({ data: { ...data, extraCost: data.extraCost ?? 0 } });
+  REVALIDATE();
+}
+
+export async function deleteSubstitution(id: string) {
+  await requireAdmin();
+  await prisma.substitutionOption.delete({ where: { id } });
+  REVALIDATE();
+} "use client";
+
+import { useState } from "react";
+import {
+  createCategory,
+  updateCategory,
+  deleteCategory,
+  createMenuItem,
+  deleteMenuItem,
+  updateStock,
+  createIngredient,
+  updateMenuItem, // Se necessário, adicione a função updateMenuItem no actions.ts
+} from "./actions";
+import Image from "next/image";
+
+interface Props {
+  categories: any[];
+  allIngredients: any[];
+}
+
+export function AdminMenuClient({ categories: initialCategories, allIngredients }: Props) {
+  const [categories, setCategories] = useState(initialCategories);
+  const [showCatForm, setShowCatForm] = useState(false);
+  const [showItemForm, setShowItemForm] = useState<string | null>(null); // categoryId for new
+  const [editItem, setEditItem] = useState<any | null>(null); // Item to edit
+  const [showIngForm, setShowIngForm] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  // ── Criar categoria ──
+  async function handleCreateCategory(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setLoading(true);
+    const fd = new FormData(e.currentTarget);
+    const restaurant = categories[0]?.restaurantId ?? "";
+    await createCategory({
+      restaurantId: restaurant,
+      name: fd.get("name") as string,
+      description: fd.get("description") as string,
+      imageUrl: fd.get("imageUrl") as string,
+      position: parseInt(fd.get("position") as string) || categories.length,
+    });
+    setShowCatForm(false);
+    setLoading(false);
+    window.location.reload();
+  }
+
+  // ── Criar item ──
+  async function handleCreateItem(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setLoading(true);
+    const fd = new FormData(e.currentTarget);
+    await createMenuItem(fd);
+    setShowItemForm(null);
+    setLoading(false);
+    window.location.reload();
+  }
+
+  // ── Atualizar item ──
+  async function handleUpdateItem(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setLoading(true);
+    const fd = new FormData(e.currentTarget);
+    const data = {
+      name: fd.get("name") as string,
+      description: fd.get("description") as string,
+      price: parseFloat(fd.get("price") as string),
+      position: parseInt(fd.get("position") as string) || 0,
+      containsPork: fd.get("containsPork") === "on",
+      containsGluten: fd.get("containsGluten") === "on",
+      containsDairy: fd.get("containsDairy") === "on",
+      containsSeafood: fd.get("containsSeafood") === "on",
+      containsNuts: fd.get("containsNuts") === "on",
+      isVegetarian: fd.get("isVegetarian") === "on",
+      isVegan: fd.get("isVegan") === "on",
+      isSpicy: fd.get("isSpicy") === "on",
+    };
+    await updateMenuItem(editItem.id, data);
+    setEditItem(null);
+    setLoading(false);
+    window.location.reload();
+  }
+
+  // ── Criar ingrediente ──
+  async function handleCreateIngredient(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setLoading(true);
+    const fd = new FormData(e.currentTarget);
+    await createIngredient({
+      name: fd.get("name") as string,
+      imageUrl: fd.get("imageUrl") as string,
+    });
+    setShowIngForm(false);
+    setLoading(false);
+    window.location.reload();
+  }
+
+  return (
+    <div className="p-6 max-w-4xl mx-auto bg-white shadow-lg rounded-lg">
+      <div className="flex items-center justify-between mb-6">
+        <h1 className="font-serif text-2xl text-gray-800">Cardápio</h1>
+        <div className="flex gap-2">
+          <button
+            onClick={() => setShowIngForm(!showIngForm)}
+            className="text-xs border border-gray-300 text-gray-700 px-3 py-2 rounded-xl hover:bg-gray-100"
+          >
+            + Ingrediente
+          </button>
+          <button
+            onClick={() => setShowCatForm(!showCatForm)}
+            className="bg-blue-500 text-white font-bold px-4 py-2 rounded-xl text-sm hover:bg-blue-600"
+          >
+            + Categoria
+          </button>
+        </div>
+      </div>
+
+      {/* Form novo ingrediente */}
+      {showIngForm && (
+        <form onSubmit={handleCreateIngredient} className="bg-gray-50 border border-gray-200 rounded-2xl p-4 mb-4 flex gap-3 items-end">
+          <div className="flex-1">
+            <label className="text-xs text-gray-600 block mb-1">Nome</label>
+            <input name="name" required placeholder="ex: Tofu" className="w-full bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+          </div>
+          <div className="w-20">
+            <label className="text-xs text-gray-600 block mb-1">Imagem</label>
+            <input name="imageUrl" placeholder="URL" className="w-full bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+          </div>
+          <button type="submit" disabled={loading} className="bg-blue-500 text-white font-bold px-4 py-2 rounded-xl text-sm hover:bg-blue-600">
+            Guardar
+          </button>
+        </form>
+      )}
+
+      {/* Form nova categoria */}
+      {showCatForm && (
+        <form onSubmit={handleCreateCategory} className="bg-gray-50 border border-gray-200 rounded-2xl p-4 mb-4">
+          <h2 className="font-serif text-lg mb-3 text-gray-800">Nova categoria</h2>
+          <div className="grid grid-cols-2 gap-3 mb-3">
+            <input name="name" required placeholder="Nome (ex: Entradas)" className="bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+            <input name="imageUrl" placeholder="URL da Imagem" className="bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+            <input name="description" placeholder="Descrição (opcional)" className="bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none col-span-2 hover:border-blue-300 focus:border-blue-500" />
+            <input name="position" type="number" placeholder="Posição (ordem)" className="bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+          </div>
+          <div className="flex gap-2">
+            <button type="submit" disabled={loading} className="bg-blue-500 text-white font-bold px-5 py-2 rounded-xl text-sm disabled:opacity-50 hover:bg-blue-600">
+              {loading ? "..." : "Criar categoria"}
+            </button>
+            <button type="button" onClick={() => setShowCatForm(false)} className="px-5 py-2 rounded-xl text-sm text-gray-600 border border-gray-300 hover:bg-gray-100">
+              Cancelar
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Categorias e itens */}
+      <div className="flex flex-col gap-6">
+        {categories.map((cat) => (
+          <div key={cat.id} className="bg-gray-50 border border-gray-200 rounded-2xl overflow-hidden">
+            {/* Header da categoria */}
+            <div className="flex items-center justify-between px-5 py-4 border-b border-gray-200">
+              <div className="flex items-center gap-2">
+                {cat.imageUrl && <Image src={cat.imageUrl} alt={cat.name} width={40} height={40} className="rounded-full" />}
+                <div>
+                  <h2 className="font-serif text-lg text-gray-800">{cat.name}</h2>
+                  <p className="text-xs text-gray-600">{cat.items.length} itens</p>
+                </div>
+              </div>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => updateCategory(cat.id, { isActive: !cat.isActive })}
+                  className={`text-xs px-3 py-1.5 rounded-lg border ${cat.isActive ? "border-green-300 text-green-600" : "border-red-300 text-red-600"} hover:bg-gray-100`}
+                >
+                  {cat.isActive ? "● Activa" : "○ Inactiva"}
+                </button>
+                <button
+                  onClick={() => setShowItemForm(cat.id)}
+                  className="text-xs bg-blue-500 text-white font-bold px-3 py-1.5 rounded-lg hover:bg-blue-600"
+                >
+                  + Item
+                </button>
+              </div>
+            </div>
+
+            {/* Form novo item */}
+            {showItemForm === cat.id && (
+              <form onSubmit={handleCreateItem} className="p-4 bg-gray-100 border-b border-gray-200">
+                <h3 className="text-sm font-semibold mb-3 text-gray-800">Novo item em {cat.name}</h3>
+                <input type="hidden" name="categoryId" value={cat.id} />
+                <div className="grid grid-cols-2 gap-2 mb-3">
+                  <input name="name" required placeholder="Nome do prato" className="col-span-2 bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+                  <textarea name="description" placeholder="Descrição" rows={2} className="col-span-2 bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none resize-none hover:border-blue-300 focus:border-blue-500" />
+                  <div>
+                    <label className="text-xs text-gray-600 block mb-1">Preço (MT)</label>
+                    <input name="price" type="number" step="0.01" required placeholder="0.00" className="w-full bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+                  </div>
+                  <div>
+                    <label className="text-xs text-gray-600 block mb-1">Posição</label>
+                    <input name="position" type="number" placeholder="0" className="w-full bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="text-xs text-gray-600 block mb-1">Imagem</label>
+                    <input name="image" type="file" accept="image/*" className="text-xs text-gray-600 file:bg-gray-200 file:border-0 file:rounded-lg file:px-3 file:py-1.5 file:text-gray-800 file:text-xs file:mr-2" />
+                  </div>
+                </div>
+
+                {/* Flags dietéticas */}
+                <div className="mb-3">
+                  <p className="text-xs text-gray-600 mb-2">Contém:</p>
+                  <div className="flex flex-wrap gap-3">
+                    {[
+                      { name: "containsPork", label: "Porco" },
+                      { name: "containsGluten", label: "Glúten" },
+                      { name: "containsDairy", label: "Lacticínios" },
+                      { name: "containsSeafood", label: "Marisco" },
+                      { name: "containsNuts", label: "Frutos secos" },
+                      { name: "isVegetarian", label: "Vegetariano" },
+                      { name: "isVegan", label: "Vegan" },
+                      { name: "isSpicy", label: "Picante" },
+                    ].map(({ name, label }) => (
+                      <label key={name} className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
+                        <input type="checkbox" name={name} className="accent-blue-500" />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Stock */}
+                <div className="flex items-center gap-4 mb-3">
+                  <label className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
+                    <input type="checkbox" name="trackStock" checked className="accent-blue-500" /> {/* Sempre checked para todos terem stock */}
+                    Controlar stock
+                  </label>
+                  <div>
+                    <input name="stockQty" type="number" placeholder="Stock inicial" className="bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none w-32 hover:border-blue-300 focus:border-blue-500" />
+                  </div>
+                </div>
+
+                {/* Ingredientes */}
+                {allIngredients.length > 0 && (
+                  <div className="mb-3">
+                    <p className="text-xs text-gray-600 mb-2">Ingredientes:</p>
+                    <div className="flex flex-wrap gap-2 max-h-32 overflow-y-auto">
+                      {allIngredients.map((ing) => (
+                        <label key={ing.id} className="flex items-center gap-1 text-xs text-gray-600 bg-gray-200 px-2 py-1 rounded-lg cursor-pointer">
+                          <input type="checkbox" name="ingredientIds" value={ing.id} className="accent-blue-500" />
+                          {ing.name}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex gap-2">
+                  <button type="submit" disabled={loading} className="bg-blue-500 text-white font-bold px-5 py-2 rounded-xl text-sm disabled:opacity-50 hover:bg-blue-600">
+                    {loading ? "..." : "Criar item"}
+                  </button>
+                  <button type="button" onClick={() => setShowItemForm(null)} className="px-5 py-2 rounded-xl text-sm text-gray-600 border border-gray-300 hover:bg-gray-100">
+                    Cancelar
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Form edição item */}
+            {editItem && (
+              <form onSubmit={handleUpdateItem} className="p-4 bg-gray-100 border-b border-gray-200">
+                <h3 className="text-sm font-semibold mb-3 text-gray-800">Editar item {editItem.name}</h3>
+                <input type="hidden" name="categoryId" value={editItem.categoryId} />
+                <div className="grid grid-cols-2 gap-2 mb-3">
+                  <input name="name" defaultValue={editItem.name} required placeholder="Nome do prato" className="col-span-2 bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+                  <textarea name="description" defaultValue={editItem.description} placeholder="Descrição" rows={2} className="col-span-2 bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none resize-none hover:border-blue-300 focus:border-blue-500" />
+                  <div>
+                    <label className="text-xs text-gray-600 block mb-1">Preço (MT)</label>
+                    <input name="price" type="number" step="0.01" defaultValue={editItem.price} required placeholder="0.00" className="w-full bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+                  </div>
+                  <div>
+                    <label className="text-xs text-gray-600 block mb-1">Posição</label>
+                    <input name="position" type="number" defaultValue={editItem.position} placeholder="0" className="w-full bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500" />
+                  </div>
+                  <div className="col-span-2">
+                    <label className="text-xs text-gray-600 block mb-1">Imagem</label>
+                    <input name="image" type="file" accept="image/*" className="text-xs text-gray-600 file:bg-gray-200 file:border-0 file:rounded-lg file:px-3 file:py-1.5 file:text-gray-800 file:text-xs file:mr-2" />
+                  </div>
+                </div>
+
+                {/* Flags dietéticas */}
+                <div className="mb-3">
+                  <p className="text-xs text-gray-600 mb-2">Contém:</p>
+                  <div className="flex flex-wrap gap-3">
+                    {[
+                      { name: "containsPork", label: "Porco", checked: editItem.containsPork },
+                      { name: "containsGluten", label: "Glúten", checked: editItem.containsGluten },
+                      { name: "containsDairy", label: "Lacticínios", checked: editItem.containsDairy },
+                      { name: "containsSeafood", label: "Marisco", checked: editItem.containsSeafood },
+                      { name: "containsNuts", label: "Frutos secos", checked: editItem.containsNuts },
+                      { name: "isVegetarian", label: "Vegetariano", checked: editItem.isVegetarian },
+                      { name: "isVegan", label: "Vegan", checked: editItem.isVegan },
+                      { name: "isSpicy", label: "Picante", checked: editItem.isSpicy },
+                    ].map(({ name, label, checked }) => (
+                      <label key={name} className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
+                        <input type="checkbox" name={name} defaultChecked={checked} className="accent-blue-500" />
+                        {label}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Stock */}
+                <div className="flex items-center gap-4 mb-3">
+                  <label className="flex items-center gap-1.5 text-xs text-gray-600 cursor-pointer">
+                    <input type="checkbox" name="trackStock" defaultChecked={editItem.stock?.trackStock || true} className="accent-blue-500" /> {/* Sempre true por default */}
+                    Controlar stock
+                  </label>
+                  <div>
+                    <input name="stockQty" type="number" defaultValue={editItem.stock?.quantity || 0} placeholder="Stock inicial" className="bg-white border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none w-32 hover:border-blue-300 focus:border-blue-500" />
+                  </div>
+                </div>
+
+                {/* Ingredientes */}
+                {allIngredients.length > 0 && (
+                  <div className="mb-3">
+                    <p className="text-xs text-gray-600 mb-2">Ingredientes:</p>
+                    <div className="flex flex-wrap gap-2 max-h-32 overflow-y-auto">
+                      {allIngredients.map((ing) => (
+                        <label key={ing.id} className="flex items-center gap-1 text-xs text-gray-600 bg-gray-200 px-2 py-1 rounded-lg cursor-pointer">
+                          <input type="checkbox" name="ingredientIds" value={ing.id} defaultChecked={editItem.ingredients.some((i: any) => i.ingredientId === ing.id)} className="accent-blue-500" />
+                          {ing.name}
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex gap-2">
+                  <button type="submit" disabled={loading} className="bg-blue-500 text-white font-bold px-5 py-2 rounded-xl text-sm disabled:opacity-50 hover:bg-blue-600">
+                    {loading ? "..." : "Atualizar item"}
+                  </button>
+                  <button type="button" onClick={() => setEditItem(null)} className="px-5 py-2 rounded-xl text-sm text-gray-600 border border-gray-300 hover:bg-gray-100">
+                    Cancelar
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {/* Lista de itens */}
+            <div className="divide-y divide-gray-200">
+              {cat.items.length === 0 ? (
+                <p className="text-xs text-gray-600 px-5 py-4">Nenhum item ainda</p>
+              ) : (
+                cat.items.map((item: any) => (
+                  <div key={item.id} className="flex items-center gap-3 px-5 py-3">
+                    <div className="flex-1 min-w-0">
+                      <p className="text-sm font-semibold text-gray-800">{item.name}</p>
+                      <p className="text-xs text-gray-600 truncate">{item.description}</p>
+                      <p className={`text-xs mt-0.5 ${item.stock.quantity <= 0 ? "text-red-600" : "text-green-600"}`}>
+                        Stock: {item.stock?.quantity || 0} {/* Sempre mostrar stock, mesmo se 0 */}
+                      </p>
+                    </div>
+                    <p className="text-sm font-bold text-blue-500 flex-shrink-0">
+                      {Number(item.price).toFixed(2)} MT
+                    </p>
+                    <div className="flex items-center gap-1 flex-shrink-0">
+                      <button
+                        onClick={() => updateStock(item.id, (item.stock?.quantity ?? 0) - 1)}
+                        className="w-6 h-6 rounded-full border border-gray-300 text-gray-600 text-xs flex items-center justify-center hover:bg-gray-100"
+                      >−</button>
+                      <button
+                        onClick={() => updateStock(item.id, (item.stock?.quantity ?? 0) + 10)}
+                        className="w-6 h-6 rounded-full border border-green-300 text-green-600 text-xs flex items-center justify-center hover:bg-green-100"
+                      >+</button>
+                    </div>
+                    <button
+                      onClick={() => setEditItem(item)}
+                      className="text-[10px] text-blue-600 border border-blue-300 px-2 py-1 rounded-lg flex-shrink-0 hover:bg-blue-100"
+                    >
+                      Editar
+                    </button>
+                    <button
+                      onClick={async () => { await deleteMenuItem(item.id); window.location.reload(); }}
+                      className="text-[10px] text-red-600 border border-red-300 px-2 py-1 rounded-lg flex-shrink-0 hover:bg-red-100"
+                    >
+                      Excluir
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}// =============================================================================
+// app/(admin)/admin/menu/page.tsx
+// Gestão do cardápio — CRUD de categorias e itens
+// =============================================================================
+
+import { prisma } from "@/lib/prisma";
+import { AdminMenuClient } from "./admin-menu-client";
+
+export default async function AdminMenuPage() {
+  const [categories, ingredients] = await Promise.all([
+    prisma.menuCategory.findMany({
+      orderBy: { position: "asc" },
+      include: {
+        items: {
+          orderBy: { position: "asc" },
+          include: {
+            stock: true,
+            ingredients: { include: { ingredient: true } },
+          },
+        },
+      },
+    }),
+    prisma.ingredient.findMany({ orderBy: { name: "asc" } }),
+  ]);
+
+  const convertedCategories = categories.map(cat => ({
+    ...cat,
+    items: cat.items.map(item => ({
+      ...item,
+      price: item.price.toNumber(),
+    }))
+  }));
+
+  return <AdminMenuClient categories={convertedCategories} allIngredients={ingredients} />;
+}import { prisma } from "@/lib/prisma";
+import { requireAdmin } from "@/lib/auth";
+
+export default async function AdminOrdersPage() {
+  await requireAdmin();
+
+  const restaurant = await prisma.restaurant.findFirst();
+  if (!restaurant) return null;
+
+  const orders = await prisma.order.findMany({
+    where: { restaurantId: restaurant.id },
+    orderBy: { createdAt: "desc" },
+    take: 50,
+    include: {
+      table: true,
+      waiter: { select: { name: true } },
+      items: {
+        include: { menuItem: { select: { name: true } } },
+      },
+    },
+  });
+
+  const STATUS_COLOR: Record<string, string> = {
+    PENDING:   "text-orange-600 bg-orange-100 border-orange-300",
+    ACCEPTED:  "text-blue-600 bg-blue-100 border-blue-300",
+    PREPARING: "text-blue-600 bg-blue-100 border-blue-300",
+    READY:     "text-yellow-600 bg-yellow-100 border-yellow-300",
+    DELIVERED: "text-green-600 bg-green-100 border-green-300",
+    CANCELLED: "text-red-600 bg-red-100 border-red-300",
+  };
+
+  return (
+    <div className="p-6 max-w-4xl mx-auto bg-white shadow-lg rounded-lg">
+      <h1 className="font-serif text-2xl text-gray-800 mb-6">Todos os Pedidos</h1>
+
+      <div className="flex flex-col gap-3">
+        {orders.map((order) => (
+          <div
+            key={order.id}
+            className="bg-gray-50 border border-gray-200 rounded-2xl p-4"
+          >
+            <div className="flex items-start justify-between mb-2">
+              <div>
+                <p className="font-serif text-lg text-gray-800">Mesa {order.table.number}</p>
+                <p className="text-xs text-gray-600">
+                  {new Date(order.createdAt).toLocaleString("pt-PT")}
+                  {order.waiter && ` · ${order.waiter.name}`}
+                </p>
+              </div>
+              <div className="text-right">
+                <span className={`text-[10px] font-bold px-2 py-1 rounded-full border ${STATUS_COLOR[order.status]}`}>
+                  {order.status}
+                </span>
+                <p className="text-sm font-bold text-blue-500 mt-1">
+                  {Number(order.totalAmount).toFixed(2)} MT
+                </p>
+              </div>
+            </div>
+            <div className="text-xs text-gray-600">
+              {order.items.map((item) => (
+                <span key={item.id} className="mr-2">
+                  {item.quantity}× {item.menuItem.name}
+                </span>
+              ))}
+            </div>
+          </div>
+        ))}
+        {orders.length === 0 && (
+          <p className="text-center text-gray-600 text-sm py-10">Nenhum pedido ainda</p>
+        )}
+      </div>
+    </div>
+  );
+}// =============================================================================
+// app/(admin)/admin/ratings/page.tsx
+// Painel de avaliações — leaderboard + detalhes por garçom
+// =============================================================================
+
+import { prisma } from "@/lib/prisma";
+import { requireAdmin } from "@/lib/auth";
+
+export default async function AdminRatingsPage() {
+  await requireAdmin();
+
+  const restaurant = await prisma.restaurant.findFirst();
+  if (!restaurant) return null;
+
+  // Todos os garçoms com estatísticas de rating
+  const waiters = await prisma.waiter.findMany({
+    where: { restaurantId: restaurant.id },
+    include: {
+      ratings: {
+        orderBy: { createdAt: "desc" },
+        include: {
+          order: { select: { table: { select: { number: true } } } },
+        },
+      },
+    },
+    orderBy: { name: "asc" },
+  });
+
+  const waitersWithStats = waiters
+    .map((w) => {
+      const n = w.ratings.length;
+      const avg = n > 0 ? w.ratings.reduce((s, r) => s + r.overall, 0) / n : 0;
+      const cats = {
+        speed:     n > 0 ? w.ratings.reduce((s, r) => s + (r.speed ?? 0), 0) / n : 0,
+        kindness:  n > 0 ? w.ratings.reduce((s, r) => s + (r.kindness ?? 0), 0) / n : 0,
+        accuracy:  n > 0 ? w.ratings.reduce((s, r) => s + (r.accuracy ?? 0), 0) / n : 0,
+        knowledge: n > 0 ? w.ratings.reduce((s, r) => s + (r.knowledge ?? 0), 0) / n : 0,
+      };
+      // Top tags
+      const posCount: Record<string, number> = {};
+      const negCount: Record<string, number> = {};
+      w.ratings.forEach((r) => {
+        r.positiveTags.forEach((t) => (posCount[t] = (posCount[t] ?? 0) + 1));
+        r.negativeTags.forEach((t) => (negCount[t] = (negCount[t] ?? 0) + 1));
+      });
+      const topPos = Object.entries(posCount).sort((a, b) => b[1] - a[1]).slice(0, 3);
+      const topNeg = Object.entries(negCount).sort((a, b) => b[1] - a[1]).slice(0, 3);
+
+      return { ...w, avg, count: n, cats, topPos, topNeg };
+    })
+    .sort((a, b) => b.avg - a.avg); // ordenar por rating desc
+
+  const RANK_EMOJI = ["1º", "2º", "3º"];
+
+  return (
+    <div className="p-6 max-w-4xl mx-auto bg-white shadow-lg rounded-lg">
+      <h1 className="font-serif text-2xl text-gray-800 mb-6">Avaliações dos Garçoms</h1>
+
+      {/* Leaderboard */}
+      <section className="mb-8">
+        <h2 className="text-xs uppercase tracking-widest text-gray-600 mb-3">
+          Classificação
+        </h2>
+        <div className="flex flex-col gap-3">
+          {waitersWithStats.map((w, i) => (
+            <div
+              key={w.id}
+              className="bg-gray-50 border border-gray-200 rounded-2xl p-4 flex items-center gap-4"
+            >
+              <span className="font-serif text-2xl w-8 text-center text-gray-800">
+                {i < 3 ? RANK_EMOJI[i] : <span className="text-gray-600 text-sm">{i + 1}</span>}
+              </span>
+              <div className="w-10 h-10 rounded-full bg-gray-200 border border-gray-300 flex items-center justify-center text-xl flex-shrink-0">
+                {w.avatarUrl ? (
+                  // eslint-disable-next-line @next/next/no-img-element
+                  <img src={w.avatarUrl} alt={w.name} className="w-full h-full object-cover rounded-full" />
+                ) : (
+                  ""
+                )}
+              </div>
+              <div className="flex-1 min-w-0">
+                <p className="font-semibold text-sm text-gray-800">{w.name}</p>
+                <p className="text-[10px] text-gray-600">{w.count} avaliações</p>
+                {w.topPos.length > 0 && (
+                  <p className="text-[10px] text-green-600 mt-0.5">
+                    {w.topPos.map((t) => t[0]).join(" · ")}
+                  </p>
+                )}
+              </div>
+              <div className="text-right">
+                <p className="text-xl font-bold text-blue-500">
+                  {w.avg ? w.avg.toFixed(1) : "—"}
+                </p>
+                <p className="text-xs mt-0.5 text-gray-600">
+                  {"⭐".repeat(Math.round(w.avg))}{"☆".repeat(5 - Math.round(w.avg))}
+                </p>
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {/* Detalhes por garçom */}
+      <section>
+        <h2 className="text-xs uppercase tracking-widest text-gray-600 mb-3">
+          Detalhes
+        </h2>
+        <div className="flex flex-col gap-6">
+          {waitersWithStats.map((w) => (
+            <div
+              key={w.id}
+              className="bg-gray-50 border border-gray-200 rounded-2xl p-5"
+            >
+              <div className="flex items-center justify-between mb-4">
+                <h3 className="font-serif text-lg text-gray-800">{w.name}</h3>
+                <p className="text-2xl font-bold text-blue-500">
+                  {w.avg ? w.avg.toFixed(1) : "—"} ⭐
+                </p>
+              </div>
+
+              {/* Barras por categoria */}
+              {w.count > 0 && (
+                <div className="space-y-2 mb-4">
+                  {(
+                    [
+                      { key: "speed", label: "Rapidez" },
+                      { key: "kindness", label: "Simpatia" },
+                      { key: "accuracy", label: "Precisão" },
+                      { key: "knowledge", label: "Conhecimento" },
+                    ] as const
+                  ).map(({ key, label }) => (
+                    <div key={key} className="flex items-center gap-3">
+                      <span className="text-xs text-gray-600 w-28 flex-shrink-0">{label}</span>
+                      <div className="flex-1 h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-blue-500 to-blue-400 rounded-full"
+                          style={{ width: `${(w.cats[key] / 5) * 100}%` }}
+                        />
+                      </div>
+                      <span className="text-xs text-blue-500 w-6 text-right">
+                        {w.cats[key] ? w.cats[key].toFixed(1) : "—"}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* Tags */}
+              {(w.topPos.length > 0 || w.topNeg.length > 0) && (
+                <div className="flex flex-wrap gap-1.5 mb-4">
+                  {w.topPos.map(([t, n]) => (
+                    <span key={t} className="text-[10px] px-2 py-0.5 rounded-full bg-green-100 border border-green-300 text-green-600">
+                      {t} ({n}×)
+                    </span>
+                  ))}
+                  {w.topNeg.map(([t, n]) => (
+                    <span key={t} className="text-[10px] px-2 py-0.5 rounded-full bg-red-100 border border-red-300 text-red-600">
+                      {t} ({n}×)
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* Avaliações recentes */}
+              {w.ratings.slice(0, 3).map((r) => (
+                <div key={r.id} className="bg-gray-100 rounded-xl p-3 mb-2">
+                  <div className="flex justify-between items-start">
+                    <p className="text-xs font-semibold text-gray-700">
+                      Mesa {r.order.table.number}
+                    </p>
+                    <p className="text-xs text-gray-600">
+                      {"⭐".repeat(r.overall)}{"☆".repeat(5 - r.overall)}
+                    </p>
+                  </div>
+                  {r.comment && (
+                    <p className="text-[11px] text-gray-600 italic mt-1">"{r.comment}"</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      </section>
+    </div>
+  );
+}"use server";
+// =============================================================================
+// app/(admin)/admin/tables/actions.ts
+// =============================================================================
+
+import { prisma } from "@/lib/prisma";
+import { requireAdmin } from "@/lib/auth";
+import { revalidatePath } from "next/cache";
+
+export async function createTable(data: {
+  restaurantId: string;
+  number: number;
+  slug: string;
+}) {
+  await requireAdmin();
+  // Garantir slug único
+  const slugBase = data.slug;
+  let slug = slugBase;
+  let i = 1;
+  while (await prisma.table.findUnique({ where: { slug } })) {
+    slug = `${slugBase}-${i++}`;
+  }
+  await prisma.table.create({ data: { ...data, slug } });
+  revalidatePath("/admin/tables");
+}
+
+export async function deleteTable(id: string) {
+  await requireAdmin();
+  await prisma.table.delete({ where: { id } });
+  revalidatePath("/admin/tables");
+}
+
+export async function toggleTableActive(id: string, isActive: boolean) {
+  await requireAdmin();
+  await prisma.table.update({ where: { id }, data: { isActive } });
+  revalidatePath("/admin/tables");
+}
+
+export async function assignWaiterToTable(data: {
+  tableId: string;
+  waiterId: string;
+}) {
+  await requireAdmin();
+  // Remover atribuição anterior para esta mesa
+  await prisma.waiterTableAssignment.deleteMany({
+    where: { tableId: data.tableId },
+  });
+  // Criar nova atribuição
+  await prisma.waiterTableAssignment.create({ data });
+  revalidatePath("/admin/tables");
+}"use client";
+// =============================================================================
+// app/(admin)/admin/tables/admin-tables-client.tsx
+// Interface de gestão de mesas com geração de QR codes
+// =============================================================================
+
+import { useState, useRef } from "react";
+import QRCode from "qrcode"; // npm install qrcode @types/qrcode
+import { createTable, deleteTable, assignWaiterToTable } from "./actions";
+
+interface TableWithDetails {
+  id: string;
+  number: number;
+  slug: string;
+  isActive: boolean;
+  qrCodeUrl: string | null;
+  assignments: { waiter: { name: string } }[];
+  _count: { orders: number };
+}
+
+interface Props {
+  restaurant: { id: string; name: string };
+  tables: TableWithDetails[];
+  waiters: { id: string; name: string }[];
+  baseUrl: string;
+}
+
+export function AdminTablesClient({ restaurant, tables: initialTables, waiters, baseUrl }: Props) {
+  const [tables, setTables] = useState(initialTables);
+  const [creatingTable, setCreatingTable] = useState(false);
+  const [newNumber, setNewNumber] = useState("");
+  const [qrCanvases, setQrCanvases] = useState<Record<string, string>>({});
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  // Gerar QR code como Data URL
+  async function generateQR(tableSlug: string): Promise<string> {
+    const url = `${baseUrl}/menu/${tableSlug}`;
+    const dataUrl = await QRCode.toDataURL(url, {
+      width: 400,
+      margin: 2,
+      color: { dark: "#0C0B09", light: "#F0EAD6" },
+      errorCorrectionLevel: "M",
+    });
+    return dataUrl;
+  }
+
+  async function handleShowQR(table: TableWithDetails) {
+    if (qrCanvases[table.id]) return; // já gerado
+    const dataUrl = await generateQR(table.slug);
+    setQrCanvases((prev) => ({ ...prev, [table.id]: dataUrl }));
+  }
+
+  async function handleDownloadQR(table: TableWithDetails) {
+    const dataUrl = await generateQR(table.slug);
+    const a = document.createElement("a");
+    a.href = dataUrl;
+    a.download = `qr-mesa-${table.number}.png`;
+    a.click();
+  }
+
+  async function handleCreate() {
+    const num = parseInt(newNumber);
+    if (!num || num < 1) return;
+    setCreatingTable(true);
+    await createTable({
+      restaurantId: restaurant.id,
+      number: num,
+      slug: `mesa-${num}`,
+    });
+    setCreatingTable(false);
+    setNewNumber("");
+    // Refresh via router se necessário
+    window.location.reload();
+  }
+
+  return (
+    <div className="p-6 max-w-4xl mx-auto bg-white shadow-lg rounded-lg">
+      <div className="flex items-center justify-between mb-6">
+        <div>
+          <h1 className="font-serif text-2xl text-gray-800">Mesas & QR Codes</h1>
+          <p className="text-xs text-gray-600 mt-1">{tables.length} mesas configuradas</p>
+        </div>
+
+        {/* Criar mesa */}
+        <div className="flex gap-2 items-center">
+          <input
+            type="number"
+            placeholder="Nº da mesa"
+            value={newNumber}
+            onChange={(e) => setNewNumber(e.target.value)}
+            className="w-28 bg-gray-100 border border-gray-300 rounded-xl px-3 py-2 text-sm text-gray-800 outline-none hover:border-blue-300 focus:border-blue-500"
+          />
+          <button
+            onClick={handleCreate}
+            disabled={creatingTable}
+            className="bg-blue-500 text-white font-bold px-4 py-2 rounded-xl text-sm disabled:opacity-50 hover:bg-blue-600"
+          >
+            {creatingTable ? "..." : "+ Criar"}
+          </button>
+        </div>
+      </div>
+
+      {/* Grid de mesas */}
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        {tables.map((table) => {
+          const menuUrl = `${baseUrl}/menu/${table.slug}`;
+          const qrSrc = qrCanvases[table.id];
+
+          return (
+            <div
+              key={table.id}
+              className="bg-gray-50 border border-gray-200 rounded-2xl p-4"
+            >
+              <div className="flex items-start justify-between mb-3">
+                <div>
+                  <h3 className="font-serif text-xl text-blue-500">
+                    Mesa {table.number}
+                  </h3>
+                  <p className="text-xs text-gray-600 mt-0.5">
+                    /{table.slug} · {table._count.orders} pedidos totais
+                  </p>
+                  {table.assignments[0] && (
+                    <p className="text-xs text-green-600 mt-1">
+                      {table.assignments[0].waiter.name}
+                    </p>
+                  )}
+                </div>
+                <span
+                  className={`text-[10px] px-2 py-1 rounded-full border ${
+                    table.isActive
+                      ? "border-green-300 text-green-600 bg-green-100"
+                      : "border-red-300 text-red-600 bg-red-100"
+                  }`}
+                >
+                  {table.isActive ? "● Activa" : "○ Inactiva"}
+                </span>
+              </div>
+
+              {/* URL */}
+              <div className="bg-gray-100 rounded-lg px-3 py-2 text-[10px] text-gray-600 font-mono mb-3 break-all">
+                {menuUrl}
+              </div>
+
+              {/* QR Code preview */}
+              {qrSrc && (
+                <div className="flex justify-center mb-3">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src={qrSrc}
+                    alt={`QR Mesa ${table.number}`}
+                    className="w-40 h-40 rounded-xl border border-gray-300"
+                  />
+                </div>
+              )}
+
+              {/* Acções */}
+              <div className="flex flex-wrap gap-2">
+                <button
+                  onClick={() => handleShowQR(table)}
+                  className="flex-1 text-xs border border-blue-300 text-blue-600 px-3 py-2 rounded-xl hover:bg-blue-100 transition-colors"
+                >
+                  {qrSrc ? "✅ QR gerado" : "Ver QR"}
+                </button>
+                <button
+                  onClick={() => handleDownloadQR(table)}
+                  className="flex-1 text-xs bg-blue-500 text-white font-semibold px-3 py-2 rounded-xl hover:bg-blue-600"
+                >
+                  Download QR
+                </button>
+              </div>
+
+              {/* Atribuir garçom */}
+              <div className="mt-3">
+                <select
+                  className="w-full bg-gray-100 border border-gray-300 rounded-xl px-3 py-2 text-xs text-gray-700 outline-none hover:border-blue-300 focus:border-blue-500"
+                  defaultValue={table.assignments[0]?.waiter?.name ?? ""}
+                  onChange={async (e) => {
+                    const waiterId = waiters.find((w) => w.name === e.target.value)?.id;
+                    if (waiterId) {
+                      await assignWaiterToTable({ tableId: table.id, waiterId });
+                    }
+                  }}
+                >
+                  <option value="">Atribuir garçom...</option>
+                  {waiters.map((w) => (
+                    <option key={w.id} value={w.name}>
+                      {w.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Canvas oculto para geração */}
+      <canvas ref={canvasRef} className="hidden" />
+    </div>
+  );
+}// =============================================================================
+// app/(admin)/admin/tables/page.tsx
+// Gestão de mesas + geração de QR codes
+// =============================================================================
+
+import { prisma } from "@/lib/prisma";
+import { requireAdmin } from "@/lib/auth";
+import { AdminTablesClient } from "./admin-tables-client";
+
+export default async function AdminTablesPage() {
+  await requireAdmin();
+
+  // Obter o restaurante (single-tenant)
+  const restaurant = await prisma.restaurant.findFirst();
+  if (!restaurant) return <p className="p-8 text-gray-600">Configure o restaurante primeiro.</p>;
+
+  const tables = await prisma.table.findMany({
+    where: { restaurantId: restaurant.id },
+    orderBy: { number: "asc" },
+    include: {
+      assignments: {
+        include: { waiter: { select: { name: true } } },
+      },
+      _count: {
+        select: { orders: true },
+      },
+    },
+  });
+
+  const waiters = await prisma.waiter.findMany({
+    where: { restaurantId: restaurant.id, isActive: true },
+    select: { id: true, name: true },
+  });
+
+  return (
+    <AdminTablesClient
+      restaurant={restaurant}
+      tables={tables}
+      waiters={waiters}
+      baseUrl={process.env.NEXT_PUBLIC_APP_URL ?? "http://localhost:3000"}
+    />
+  );
+}"use server";
+// =============================================================================
+// app/(admin)/admin/waiters/actions.ts
+// CRUD de garçoms + convite por email via Supabase Auth
+// =============================================================================
+
+import { prisma } from "@/lib/prisma";
+import { requireAdmin } from "@/lib/auth";
+import { createAdminClient } from "@/lib/supabase/server";
+import { revalidatePath } from "next/cache";
+
+// ─── Convidar garçom por email (cria conta Supabase + Profile + Waiter) ───────
+
+export async function inviteWaiter(formData: FormData) {
+  await requireAdmin();
+
+  const email   = formData.get("email") as string;
+  const name    = formData.get("name") as string;
+  const phone   = formData.get("phone") as string | null;
+  const imageFile = formData.get("avatar") as File | null;
+
+  const restaurant = await prisma.restaurant.findFirst();
+  if (!restaurant) return { error: "Restaurante não configurado" };
+
+  const supabase = createAdminClient();
+
+  // 1. Convidar utilizador via Supabase Auth (envia email de convite)
+  const { data: inviteData, error: inviteError } = await supabase.auth.admin.inviteUserByEmail(
+    email,
+    { data: { role: "WAITER", name } }
+  );
+
+  if (inviteError) {
+    console.error("[inviteWaiter]", inviteError);
+    return { error: inviteError.message };
+  }
+
+  const userId = inviteData.user.id;
+
+  // 2. Upload avatar se existir
+  let avatarUrl: string | null = null;
+  if (imageFile && imageFile.size > 0) {
+    const ext = imageFile.name.split(".").pop();
+    const path = `avatars/${userId}.${ext}`;
+    const { error: uploadErr } = await supabase.storage
+      .from("restaurant-assets")
+      .upload(path, imageFile, { contentType: imageFile.type, upsert: true });
+
+    if (!uploadErr) {
+      avatarUrl = supabase.storage.from("restaurant-assets").getPublicUrl(path).data.publicUrl;
+    }
+  }
+
+  // 3. Criar Profile
+  await prisma.profile.create({
+    data: { id: userId, email, role: "WAITER" },
+  });
+
+  // 4. Criar Waiter
+  await prisma.waiter.create({
+    data: {
+      profileId: userId,
+      restaurantId: restaurant.id,
+      name,
+      phone: phone || null,
+      avatarUrl,
+    },
+  });
+
+  revalidatePath("/admin/waiters");
+  return { success: true };
+}
+
+// ─── Actualizar garçom ────────────────────────────────────────────────────────
+
+export async function updateWaiter(
+  id: string,
+  data: { name?: string; phone?: string; isActive?: boolean }
+) {
+  await requireAdmin();
+  await prisma.waiter.update({ where: { id }, data });
+  revalidatePath("/admin/waiters");
+}
+
+// ─── Remover garçom ───────────────────────────────────────────────────────────
+
+export async function deleteWaiter(id: string) {
+  await requireAdmin();
+
+  const waiter = await prisma.waiter.findUnique({
+    where: { id },
+    include: { profile: true },
+  });
+  if (!waiter) return { error: "Garçom não encontrado" };
+
+  const supabase = createAdminClient();
+
+  // Desactivar conta Supabase Auth (não apaga para preservar histórico)
+  await supabase.auth.admin.updateUserById(waiter.profileId, {
+    ban_duration: "876600h", // ~100 anos = "banned"
+  });
+
+  // Marcar como inactivo (soft delete)
+  await prisma.waiter.update({ where: { id }, data: { isActive: false } });
+
+  revalidatePath("/admin/waiters");
+  return { success: true };
+}"use client";
+
+import { useState } from "react";
+import { inviteWaiter, updateWaiter, deleteWaiter } from "./actions";
+
+interface WaiterWithStats {
+  id: string;
+  name: string;
+  avatarUrl: string | null;
+  phone: string | null;
+  isActive: boolean;
+  profile: { email: string };
+  assignments: { table: { number: number } }[];
+  avgRating: number | null;
+  ratingCount: number;
+}
+
+interface Props {
+  restaurant: { id: string; name: string };
+  waiters: WaiterWithStats[];
+}
+
+export function AdminWaitersClient({ restaurant, waiters: initialWaiters }: Props) {
+  const [waiters, setWaiters] = useState(initialWaiters);
+  const [showForm, setShowForm] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  async function handleInvite(e: React.FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    setLoading(true);
+    setError("");
+    const fd = new FormData(e.currentTarget);
+    const res = await inviteWaiter(fd);
+    if (res?.error) {
+      setError(res.error);
+    } else {
+      setShowForm(false);
+      window.location.reload();
+    }
+    setLoading(false);
+  }
+
+  async function handleToggleActive(waiter: WaiterWithStats) {
+    await updateWaiter(waiter.id, { isActive: !waiter.isActive });
+    setWaiters((prev) =>
+      prev.map((w) => (w.id === waiter.id ? { ...w, isActive: !w.isActive } : w))
+    );
+  }
+
+  async function handleDelete(waiterId: string) {
+    if (confirm("Tem certeza que deseja excluir este garçom?")) {
+      await deleteWaiter(waiterId);
+      window.location.reload();
+    }
+  }
+
+  return (
+    <div className="p-6 max-w-4xl mx-auto bg-white shadow-lg rounded-lg">
+      <div className="flex items-center justify-between mb-6">
+        <div>
+          <h1 className="font-serif text-2xl text-gray-800">Garçoms</h1>
+          <p className="text-xs text-gray-600 mt-1">{waiters.length} registados</p>
+        </div>
+        <button
+          onClick={() => setShowForm(!showForm)}
+          className="bg-blue-500 text-white font-bold px-4 py-2 rounded-xl text-sm hover:bg-blue-600"
+        >
+          + Convidar
+        </button>
+      </div>
+
+      {/* Form de convite */}
+      {showForm && (
+        <form
+          onSubmit={handleInvite}
+          className="bg-gray-50 border border-gray-200 rounded-2xl p-5 mb-6"
+        >
+          <h2 className="font-serif text-lg mb-4 text-gray-800">Novo garçom</h2>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-3">
+            <input
+              name="name"
+              required
+              placeholder="Nome completo"
+              className="bg-white border border-gray-300 rounded-xl px-3 py-2.5 text-sm text-gray-800 placeholder:text-gray-600 outline-none hover:border-blue-300 focus:border-blue-500"
+            />
+            <input
+              name="email"
+              type="email"
+              required
+              placeholder="Email"
+              className="bg-white border border-gray-300 rounded-xl px-3 py-2.5 text-sm text-gray-800 placeholder:text-gray-600 outline-none hover:border-blue-300 focus:border-blue-500"
+            />
+            <input
+              name="phone"
+              placeholder="Telefone (opcional)"
+              className="bg-white border border-gray-300 rounded-xl px-3 py-2.5 text-sm text-gray-800 placeholder:text-gray-600 outline-none hover:border-blue-300 focus:border-blue-500"
+            />
+            <div>
+              <label className="text-xs text-gray-600 mb-1 block">Foto (opcional)</label>
+              <input
+                name="avatar"
+                type="file"
+                accept="image/*"
+                className="text-xs text-gray-600 file:bg-gray-200 file:border-0 file:rounded-lg file:px-3 file:py-1.5 file:text-gray-800 file:text-xs file:mr-2"
+              />
+            </div>
+          </div>
+          {error && <p className="text-xs text-red-600 mb-3">{error}</p>}
+          <div className="flex gap-2">
+            <button
+              type="submit"
+              disabled={loading}
+              className="bg-blue-500 text-white font-bold px-5 py-2 rounded-xl text-sm disabled:opacity-50 hover:bg-blue-600"
+            >
+              {loading ? "A enviar convite..." : "Enviar convite"}
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowForm(false)}
+              className="px-5 py-2 rounded-xl text-sm text-gray-600 border border-gray-300 hover:bg-gray-100"
+            >
+              Cancelar
+            </button>
+          </div>
+        </form>
+      )}
+
+      {/* Lista de garçoms */}
+      <div className="flex flex-col gap-3">
+        {waiters.map((waiter) => (
+          <div
+            key={waiter.id}
+            className={`bg-gray-50 border rounded-2xl p-4 flex items-center gap-4 ${
+              waiter.isActive ? "border-gray-200" : "border-red-200 opacity-60"
+            }`}
+          >
+            {/* Avatar */}
+            <div className="w-12 h-12 rounded-full bg-gray-200 border border-gray-300 flex items-center justify-center text-xl flex-shrink-0 overflow-hidden">
+              {waiter.avatarUrl ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={waiter.avatarUrl} alt={waiter.name} className="w-full h-full object-cover" />
+              ) : (
+                ""
+              )}
+            </div>
+
+            {/* Info */}
+            <div className="flex-1 min-w-0">
+              <div className="flex items-center gap-2">
+                <p className="font-semibold text-sm text-gray-800">{waiter.name}</p>
+                {!waiter.isActive && (
+                  <span className="text-[10px] px-2 py-0.5 rounded-full bg-red-100 border border-red-300 text-red-600">
+                    Inactivo
+                  </span>
+                )}
+              </div>
+              <p className="text-xs text-gray-600">{waiter.profile.email}</p>
+              {waiter.phone && (
+                <p className="text-xs text-gray-600"> {waiter.phone}</p>
+              )}
+              {waiter.assignments.length > 0 && (
+                <p className="text-xs text-blue-500 mt-0.5">
+                  Mesas: {waiter.assignments.map((a) => a.table.number).join(", ")}
+                </p>
+              )}
+            </div>
+
+            {/* Rating */}
+            <div className="text-center flex-shrink-0">
+              <p className="text-lg font-bold text-blue-500">
+                {waiter.avgRating ? waiter.avgRating.toFixed(1) : "—"}
+              </p>
+              <p className="text-[10px] text-gray-600">{waiter.ratingCount} aval.</p>
+            </div>
+
+            {/* Actions */}
+            <div className="flex flex-col gap-1.5 flex-shrink-0">
+              <button
+                onClick={() => handleToggleActive(waiter)}
+                className="text-[10px] px-3 py-1.5 rounded-lg border border-gray-300 text-gray-600 hover:text-gray-800 transition-colors hover:bg-gray-100"
+              >
+                {waiter.isActive ? "Desactivar" : "Activar"}
+              </button>
+              <button
+                onClick={() => handleDelete(waiter.id)}
+                className="text-[10px] px-3 py-1.5 rounded-lg border border-red-300 text-red-600 hover:text-red-800 transition-colors hover:bg-red-100"
+              >
+                Excluir
+              </button>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}// =============================================================================
+// app/(admin)/admin/waiters/page.tsx
+// Gestão de garçoms
+// =============================================================================
+
+import { prisma } from "@/lib/prisma";
+import { requireAdmin } from "@/lib/auth";
+import { AdminWaitersClient } from "./admin-waiters-client";
+
+export default async function AdminWaitersPage() {
+  await requireAdmin();
+
+  const restaurant = await prisma.restaurant.findFirst();
+  if (!restaurant) return null;
+
+  const waiters = await prisma.waiter.findMany({
+    where: { restaurantId: restaurant.id },
+    include: {
+      profile: { select: { email: true } },
+      assignments: { include: { table: { select: { number: true } } } },
+      ratings: {
+        select: { overall: true },
+      },
+    },
+    orderBy: { name: "asc" },
+  });
+
+  // Calcular médias
+  const waitersWithStats = waiters.map((w) => ({
+    ...w,
+    avgRating:
+      w.ratings.length > 0
+        ? w.ratings.reduce((s, r) => s + r.overall, 0) / w.ratings.length
+        : null,
+    ratingCount: w.ratings.length,
+  }));
+
+  return (
+    <AdminWaitersClient
+      restaurant={restaurant}
+      waiters={waitersWithStats}
+    />
+  );
+}import { prisma } from "@/lib/prisma";
+import { requireAdmin } from "@/lib/auth";
+import Link from "next/link";
+
+export default async function AdminDashboardPage() {
+  await requireAdmin();
+
+  const restaurant = await prisma.restaurant.findFirst();
+  if (!restaurant) {
+    return (
+      <div className="p-8 text-center">
+        <p className="text-gray-600">Nenhum restaurante configurado.</p>
+        <p className="text-xs text-gray-700 mt-2">
+          Corre o seed: <code>npx prisma db seed</code>
+        </p>
+      </div>
+    );
+  }
+
+  const [tableCount, waiterCount, ordersTodayCount, ratingsCount] = await Promise.all([
+    prisma.table.count({ where: { restaurantId: restaurant.id } }),
+    prisma.waiter.count({ where: { restaurantId: restaurant.id, isActive: true } }),
+    prisma.order.count({
+      where: {
+        restaurantId: restaurant.id,
+        createdAt: { gte: new Date(new Date().setHours(0, 0, 0, 0)) },
+      },
+    }),
+    prisma.rating.count({
+      where: { order: { restaurantId: restaurant.id } },
+    }),
+  ]);
+
+  const recentOrders = await prisma.order.findMany({
+    where: { restaurantId: restaurant.id },
+    orderBy: { createdAt: "desc" },
+    take: 5,
+    include: { table: true },
+  });
+
+  const STATUS_COLOR: Record<string, string> = {
+    PENDING:   "text-orange-600",
+    ACCEPTED:  "text-blue-600",
+    PREPARING: "text-blue-600",
+    READY:     "text-yellow-600",
+    DELIVERED: "text-green-600",
+    CANCELLED: "text-red-600",
+  };
+
+  return (
+    <div className="p-6 max-w-4xl mx-auto bg-white shadow-lg rounded-lg">
+      <h1 className="font-serif text-2xl text-gray-800 mb-6">
+        Dashboard — {restaurant.name}
+      </h1>
+
+      {/* Stats */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-8">
+        {[
+          { n: tableCount, l: "Mesas", icon: "", href: "/admin/tables" },
+          { n: waiterCount, l: "Garçoms activos", icon: "", href: "/admin/waiters" },
+          { n: ordersTodayCount, l: "Pedidos hoje", icon: "", href: "/admin/orders" },
+          { n: ratingsCount, l: "Avaliações", icon: "", href: "/admin/ratings" },
+        ].map(({ n, l, icon, href }) => (
+          <Link
+            key={l}
+            href={href}
+            className="bg-gray-50 border border-gray-200 rounded-2xl p-4 text-center hover:border-blue-300 transition-colors"
+          >
+            <p className="text-2xl mb-1">{icon}</p>
+            <p className="text-2xl font-bold text-blue-500">{n}</p>
+            <p className="text-[10px] text-gray-600 mt-1">{l}</p>
+          </Link>
+        ))}
+      </div>
+
+      {/* Pedidos recentes */}
+      <div>
+        <h2 className="text-xs uppercase tracking-widest text-gray-600 mb-3">
+          Pedidos recentes
+        </h2>
+        <div className="flex flex-col gap-2">
+          {recentOrders.map((order) => (
+            <div
+              key={order.id}
+              className="bg-gray-50 border border-gray-200 rounded-xl px-4 py-3 flex items-center justify-between"
+            >
+              <div>
+                <p className="text-sm font-semibold text-gray-800">Mesa {order.table.number}</p>
+                <p className="text-[10px] text-gray-600">
+                  {new Date(order.createdAt).toLocaleString("pt-PT")}
+                </p>
+              </div>
+              <div className="text-right">
+                <p className={`text-xs font-semibold ${STATUS_COLOR[order.status]}`}>
+                  {order.status}
+                </p>
+                <p className="text-xs text-blue-500">
+                  {Number(order.totalAmount).toFixed(2)} MT
+                </p>
+              </div>
+            </div>
+          ))}
+          {recentOrders.length === 0 && (
+            <p className="text-xs text-gray-600 text-center py-6">Nenhum pedido ainda</p>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}// =============================================================================
+// app/(admin)/layout.tsx
+// Layout do admin com sidebar e protecção de rota
+// =============================================================================
+
+import { requireAdmin } from "@/lib/auth";
+import Link from "next/link";
+
+export default async function AdminLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  await requireAdmin(); // Redireciona se não for admin
+
+  const NAV = [
+    { href: "/admin", label: "Dashboard", exact: true },
+    { href: "/admin/menu", label: "Cardápio" },
+    { href: "/admin/tables", label: "Mesas & QR" },
+    { href: "/admin/waiters", label: "Garçoms" },
+    { href: "/admin/orders", label: "Pedidos" },
+    { href: "/admin/ratings", label: "Avaliações" },
+  ];
+
+  return (
+    <div className="min-h-screen bg-white text-gray-800 flex">
+      {/* ── Sidebar desktop ── */}
+      <aside className="hidden md:flex flex-col w-60 bg-gray-100 border-r border-gray-200 p-4 sticky top-0 h-screen">
+        <div className="mb-8">
+          <h1 className="font-serif text-lg text-gray-800">Admin</h1>
+          <p className="text-xs text-gray-600 mt-1">Sabores do Mar</p>
+        </div>
+        <nav className="flex flex-col gap-1">
+          {NAV.map(({ href, label }) => (
+            <Link
+              key={href}
+              href={href}
+              className="px-3 py-2.5 rounded-xl text-sm text-gray-600 hover:bg-gray-200 hover:text-gray-800 transition-colors"
+            >
+              {label}
+            </Link>
+          ))}
+        </nav>
+        <div className="mt-auto">
+          <Link
+            href="/auth/logout"
+            className="px-3 py-2.5 rounded-xl text-sm text-gray-600 hover:text-gray-800 flex items-center gap-2"
+          >
+            Sair
+          </Link>
+        </div>
+      </aside>
+
+      {/* ── Conteúdo ── */}
+      <main className="flex-1 overflow-auto">
+        {/* Mobile navbar */}
+        <nav className="md:hidden flex overflow-x-auto gap-2 px-3 py-2 bg-gray-100 border-b border-gray-200 no-scrollbar">
+          {NAV.map(({ href, label }) => (
+            <Link
+              key={href}
+              href={href}
+              className="whitespace-nowrap px-3 py-1.5 rounded-full text-xs bg-gray-200 text-gray-600 border border-gray-300"
+            >
+              {label}
+            </Link>
+          ))}
+        </nav>
+        {children}
+      </main>
+    </div>
+  );
+}"use server";
+// =============================================================================
+// app/(public)/menu/[tableSlug]/actions.ts
+// Server Actions para criação de pedido e avaliação
+// =============================================================================
+
+import { prisma } from "@/lib/prisma";
+import { revalidatePath } from "next/cache";
+import type { CartItemCustomization } from "./menu-client";
+
+// ─── Tipos de input ────────────────────────────────────────────────────────────
+
+interface OrderItemInput {
+  menuItemId: string;
+  quantity: number;
+  unitPrice: number;
+  notes?: string;
+  customizations: CartItemCustomization[];
+}
+
+interface SubmitOrderInput {
+  tableId: string;
+  restaurantId: string;
+  waiterId: string | null;
+  sessionId: string;
+  notes?: string;
+  items: OrderItemInput[];
+}
+
+// ─── Submeter pedido ─────────────────────────────────────────────────────────
+
+export async function submitOrder(input: SubmitOrderInput): Promise<{
+  orderId?: string;
+  error?: string;
+}> {
+  try {
+    // Validar que a mesa existe
+    const table = await prisma.table.findUnique({
+      where: { id: input.tableId, isActive: true },
+    });
+    if (!table) return { error: "Mesa não encontrada" };
+
+    // Validar itens e calcular total
+    const itemIds = input.items.map((i) => i.menuItemId);
+    const menuItems = await prisma.menuItem.findMany({
+      where: { id: { in: itemIds }, isActive: true },
+      include: { stock: true },
+    });
+
+    // Verificar stock
+    for (const orderItem of input.items) {
+      const mi = menuItems.find((m) => m.id === orderItem.menuItemId);
+      if (!mi) return { error: `Item inválido: ${orderItem.menuItemId}` };
+      if (mi.stock?.trackStock && mi.stock.quantity <= 0) {
+        return { error: `"${mi.name}" está esgotado` };
+      }
+    }
+
+    // Calcular total
+    const totalAmount = input.items.reduce((sum, oi) => {
+      const base = oi.unitPrice * oi.quantity;
+      const extras = oi.customizations.reduce(
+        (s, c) => s + c.extraCost * oi.quantity,
+        0
+      );
+      return sum + base + extras;
+    }, 0);
+
+    // Criar pedido em transação
+    const order = await prisma.$transaction(async (tx) => {
+      // 1. Criar Order
+      const newOrder = await tx.order.create({
+        data: {
+          restaurantId: input.restaurantId,
+          tableId: input.tableId,
+          waiterId: input.waiterId,
+          sessionId: input.sessionId,
+          notes: input.notes,
+          totalAmount,
+          status: "PENDING",
+        },
+      });
+
+      // 2. Criar OrderItems + OrderCustomizations
+      for (const oi of input.items) {
+        const orderItem = await tx.orderItem.create({
+          data: {
+            orderId: newOrder.id,
+            menuItemId: oi.menuItemId,
+            quantity: oi.quantity,
+            unitPrice: oi.unitPrice,
+            notes: oi.notes,
+          },
+        });
+
+        // Customizações
+        for (const cust of oi.customizations) {
+          await tx.orderCustomization.create({
+            data: {
+              orderItemId: orderItem.id,
+              ingredientId: cust.ingredientId,
+              substituteIngredientId: cust.substituteId ?? null,
+              type: cust.type,
+              extraCost: cust.extraCost,
+            },
+          });
+        }
+      }
+
+      // 3. Decrementar stock
+      for (const oi of input.items) {
+        const mi = menuItems.find((m) => m.id === oi.menuItemId);
+        if (mi?.stock?.trackStock) {
+          await tx.stock.update({
+            where: { menuItemId: oi.menuItemId },
+            data: {
+              quantity: {
+                decrement: oi.quantity,
+              },
+            },
+          });
+        }
+      }
+
+      return newOrder;
+    });
+
+    return { orderId: order.id };
+  } catch (error) {
+    console.error("[submitOrder]", error);
+    return { error: "Erro ao enviar pedido. Tente novamente." };
+  }
+}
+
+// ─── Submeter avaliação ───────────────────────────────────────────────────────
+
+interface SubmitRatingInput {
+  orderId: string;
+  waiterId: string;
+  sessionId: string;
+  overall: number;
+  speed?: number;
+  kindness?: number;
+  accuracy?: number;
+  knowledge?: number;
+  comment?: string;
+  positiveTags: string[];
+  negativeTags: string[];
+}
+
+export async function submitRating(input: SubmitRatingInput): Promise<{
+  success?: boolean;
+  error?: string;
+}> {
+  try {
+    // Verificar que o pedido pertence a esta sessão e foi entregue
+    const order = await prisma.order.findUnique({
+      where: { id: input.orderId },
+    });
+
+    if (!order) return { error: "Pedido não encontrado" };
+    if (order.sessionId !== input.sessionId)
+      return { error: "Sem permissão" };
+    if (order.status !== "DELIVERED")
+      return { error: "Pedido ainda não foi entregue" };
+
+    // Criar avaliação (upsert — só 1 por pedido)
+    await prisma.rating.upsert({
+      where: { orderId: input.orderId },
+      create: {
+        orderId: input.orderId,
+        waiterId: input.waiterId,
+        overall: input.overall,
+        speed: input.speed,
+        kindness: input.kindness,
+        accuracy: input.accuracy,
+        knowledge: input.knowledge,
+        comment: input.comment,
+        positiveTags: input.positiveTags,
+        negativeTags: input.negativeTags,
+      },
+      update: {
+        overall: input.overall,
+        speed: input.speed,
+        kindness: input.kindness,
+        accuracy: input.accuracy,
+        knowledge: input.knowledge,
+        comment: input.comment,
+        positiveTags: input.positiveTags,
+        negativeTags: input.negativeTags,
+      },
+    });
+
+    return { success: true };
+  } catch (error) {
+    console.error("[submitRating]", error);
+    return { error: "Erro ao guardar avaliação." };
+  }
+}
+
+// ─── Obter status do pedido ───────────────────────────────────────────────────
+
+export async function getOrderStatus(sessionId: string) {
+  const orders = await prisma.order.findMany({
+    where: { sessionId },
+    orderBy: { createdAt: "desc" },
+  });
+  return orders;
+}"use client";
+
+import { useState } from "react";
+import type { CartItem } from "./menu-client";
+
+interface Props {
+  open: boolean;
+  onClose: () => void;
+  cart: CartItem[];
+  total: number;
+  onRemove: (key: string) => void;
+  onUpdateQty: (key: string, qty: number) => void;
+  onSubmit: (notes: string) => Promise<void>;
+  submitting: boolean;
+}
+
+export function CartSheet({
+  open,
+  onClose,
+  cart,
+  total,
+  onRemove,
+  onUpdateQty,
+  onSubmit,
+  submitting,
+}: Props) {
+  const [notes, setNotes] = useState("");
+
+  return (
+    <>
+      {/* Overlay */}
+      <div
+        className={`fixed inset-0 bg-black/70 z-40 transition-opacity ${
+          open ? "opacity-100 pointer-events-auto" : "opacity-0 pointer-events-none"
+        }`}
+        onClick={onClose}
+      />
+
+      {/* Sheet */}
+      <div
+        className={`fixed bottom-0 left-0 right-0 z-50 bg-white border-t border-gray-200 rounded-t-3xl transition-transform duration-300 max-h-[82vh] flex flex-col ${
+          open ? "translate-y-0" : "translate-y-full"
+        }`}
+      >
+        <div className="w-10 h-1 bg-gray-300 rounded-full mx-auto mt-4 mb-3 flex-shrink-0" />
+
+        <div className="overflow-y-auto flex-1 px-5 pb-2">
+          <h2 className="font-serif text-2xl mb-4 text-gray-800">O meu pedido</h2>
+
+          {cart.length === 0 ? (
+            <p className="text-gray-600 text-sm text-center py-10">
+              Nenhum item adicionado ainda
+            </p>
+          ) : (
+            <div className="flex flex-col gap-3">
+              {cart.map((ci) => (
+                <div
+                  key={ci.cartKey}
+                  className="flex gap-3 p-3 bg-gray-100 rounded-xl"
+                >
+                  <div className="flex-1">
+                    <p className="text-sm font-semibold text-gray-800">
+                      {ci.menuItem.name}
+                    </p>
+                    {ci.customizations.map((c) => (
+                      <p key={c.ingredientId} className="text-[10px] text-blue-500 mt-0.5">
+                        {c.type === "REMOVE"
+                          ? `Sem ${c.ingredientName}`
+                          : `${c.ingredientName} → ${c.substituteName}`}
+                      </p>
+                    ))}
+                    {ci.notes && (
+                      <p className="text-[10px] text-gray-600 mt-0.5 italic">
+                        {ci.notes}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Qty controls */}
+                  <div className="flex flex-col items-end justify-between">
+                    <p className="text-blue-500 font-bold text-sm">
+                      {(Number(ci.menuItem.price) * ci.quantity).toFixed(2)} MT
+                    </p>
+                    <div className="flex items-center gap-2 mt-1">
+                      <button
+                        onClick={() => {
+                          if (ci.quantity <= 1) onRemove(ci.cartKey);
+                          else onUpdateQty(ci.cartKey, ci.quantity - 1);
+                        }}
+                        className="w-6 h-6 rounded-full border border-gray-300 text-gray-600 text-sm flex items-center justify-center hover:bg-gray-200"
+                      >
+                        −
+                      </button>
+                      <span className="text-sm font-semibold w-4 text-center text-gray-800">
+                        {ci.quantity}
+                      </span>
+                      <button
+                        onClick={() => onUpdateQty(ci.cartKey, ci.quantity + 1)}
+                        className="w-6 h-6 rounded-full border border-blue-300 text-blue-600 text-sm flex items-center justify-center hover:bg-blue-100"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {/* Total */}
+          {cart.length > 0 && (
+            <div className="flex justify-between py-4 border-t border-gray-200 mt-3 text-base font-bold text-gray-800">
+              <span>Total</span>
+              <span className="text-blue-500">{total.toFixed(2)} MT</span>
+            </div>
+          )}
+
+          {/* Notas gerais */}
+          <textarea
+            className="w-full bg-gray-100 border border-gray-300 rounded-xl p-3 text-sm text-gray-800 placeholder:text-gray-600 outline-none resize-none focus:border-blue-500 mt-1"
+            rows={2}
+            placeholder="Observações gerais (ex: alergia a amendoins...)"
+            value={notes}
+            onChange={(e) => setNotes(e.target.value)}
+          />
+        </div>
+
+        {/* CTA fixo */}
+        <div className="px-5 pb-8 pt-3 flex-shrink-0 border-t border-gray-200">
+          <button
+            disabled={cart.length === 0 || submitting}
+            onClick={() => onSubmit(notes)}
+            className="w-full bg-blue-500 disabled:opacity-40 text-white font-bold py-4 rounded-2xl text-base active:scale-[0.99] transition-transform hover:bg-blue-600"
+          >
+            {submitting ? "A enviar..." : "Enviar pedido para a cozinha"}
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}"use client";
+// =============================================================================
+// app/(public)/menu/[tableSlug]/menu-client.tsx
+// Client Component — interactividade total do menu
+// Carrinho local + Realtime stock + envio de pedido
+// =============================================================================
+
+import { useEffect, useReducer, useRef, useState, useCallback } from "react";
+import { getSupabaseClient } from "@/lib/supabase/client";
+import { submitOrder, getOrderStatus } from "./actions";
+import { MenuItemCard } from "./menu-item-card";
+import { CartSheet } from "./cart-sheet";
+import { RatingForm } from "./rating-form";
+import type {
+  MenuCategory,
+  MenuItem,
+  Table,
+  Restaurant,
+  Stock,
+  MenuItemIngredient,
+  Ingredient,
+  SubstitutionOption,
+} from "@prisma/client";
+
+// ─── Tipos ────────────────────────────────────────────────────────────────────
+
+export type IngredientWithDetails = MenuItemIngredient & {
+  ingredient: Ingredient;
+};
+export type SubstitutionWithDetails = SubstitutionOption & {
+  ingredient: Ingredient;
+  substitute: Ingredient;
+};
+export type MenuItemFull = MenuItem & {
+  stock: Stock | null;
+  ingredients: IngredientWithDetails[];
+};
+export type CategoryFull = MenuCategory & { items: MenuItemFull[] };
+
+// Customização de um item no carrinho
+export interface CartItemCustomization {
+  ingredientId: string;
+  ingredientName: string;
+  type: "REMOVE" | "SUBSTITUTE";
+  substituteId?: string;
+  substituteName?: string;
+  extraCost: number;
+}
+
+// Item no carrinho
+export interface CartItem {
+  menuItem: MenuItemFull;
+  quantity: number;
+  customizations: CartItemCustomization[];
+  notes?: string;
+  cartKey: string; // uuid único para cada item no carrinho
+}
+
+// Filtros dietéticos
+export type DietFilter =
+  | "containsPork"
+  | "containsGluten"
+  | "containsDairy"
+  | "containsSeafood"
+  | "containsNuts";
+
+// ─── Reducer do carrinho ──────────────────────────────────────────────────────
+
+type CartAction =
+  | { type: "ADD"; item: CartItem }
+  | { type: "REMOVE"; cartKey: string }
+  | { type: "UPDATE_QTY"; cartKey: string; quantity: number }
+  | { type: "CLEAR" };
+
+function cartReducer(state: CartItem[], action: CartAction): CartItem[] {
+  switch (action.type) {
+    case "ADD":
+      return [...state, action.item];
+    case "REMOVE":
+      return state.filter((i) => i.cartKey !== action.cartKey);
+    case "UPDATE_QTY":
+      return state.map((i) =>
+        i.cartKey === action.cartKey
+          ? { ...i, quantity: action.quantity }
+          : i
+      );
+    case "CLEAR":
+      return [];
+    default:
+      return state;
+  }
+}
+
+// ─── Props ────────────────────────────────────────────────────────────────────
+
+interface Props {
+  table: Table;
+  restaurant: Restaurant;
+  categories: CategoryFull[];
+  subsMap: Record<string, SubstitutionWithDetails[]>;
+  assignedWaiter: { id: string; name: string; avatarUrl: string | null } | null;
+}
+
+// ─── Componente Principal ─────────────────────────────────────────────────────
+
+export function MenuClient({
+  table,
+  restaurant,
+  categories,
+  subsMap,
+  assignedWaiter,
+}: Props) {
+  const supabase = getSupabaseClient();
+
+  // Estado do stock em tempo real (stockMap: menuItemId → quantity | null)
+  const [stockMap, setStockMap] = useState<Record<string, number | null>>(() => {
+    const map: Record<string, number | null> = {};
+    for (const cat of categories) {
+      for (const item of cat.items) {
+        map[item.id] = item.stock?.trackStock ? item.stock.quantity : null;
+      }
+    }
+    return map;
+  });
+
+  // Filtros activos
+  const [activeFilters, setActiveFilters] = useState<Set<DietFilter>>(new Set());
+
+  // Categoria activa
+  const [activeCategory, setActiveCategory] = useState<string>("all");
+
+  // Carrinho
+  const [cart, dispatchCart] = useReducer(cartReducer, []);
+  const [cartOpen, setCartOpen] = useState(false);
+
+  // Estado do pedido
+  const [orderStatus, setOrderStatus] = useState<
+    "idle" | "submitting" | "success" | "error"
+  >("idle");
+  const [orderId, setOrderId] = useState<string | null>(null);
+  const [orderDelivered, setOrderDelivered] = useState(false);
+  const [orders, setOrders] = useState<any[]>([]); // Para visualizar status
+
+  // Rating
+  const [showRating, setShowRating] = useState(false);
+
+  // Session ID anónimo (guardado em localStorage)
+  const sessionIdRef = useRef<string>("");
+  useEffect(() => {
+    let sid = localStorage.getItem("qrmenu_session");
+    if (!sid) {
+      sid = crypto.randomUUID();
+      localStorage.setItem("qrmenu_session", sid);
+    }
+    sessionIdRef.current = sid;
+
+    // Carregar status dos pedidos
+    async function loadOrders() {
+      const ordersData = await getOrderStatus(sid);
+      setOrders(ordersData);
+    }
+    loadOrders();
+  }, []);
+
+  // ─── Supabase Realtime: stock ──────────────────────────────────────────────
+  useEffect(() => {
+    const channel = supabase
+      .channel(`stock:restaurant:${table.restaurantId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "stock",
+        },
+        (payload) => {
+          const updated = payload.new as { menu_item_id: string; quantity: number; track_stock: boolean };
+          setStockMap((prev) => ({
+            ...prev,
+            [updated.menu_item_id]: updated.track_stock ? updated.quantity : null,
+          }));
+        }
+      )
+      .subscribe();
+
+    return () => { supabase.removeChannel(channel); };
+  }, [supabase, table.restaurantId]);
+
+  // ─── Supabase Realtime: status do pedido ──────────────────────────────────
+  useEffect(() => {
+    if (!orderId) return;
+
+    const channel = supabase
+      .channel(`order:${orderId}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "orders",
+          filter: `id=eq.${orderId}`,
+        },
+        (payload) => {
+          const order = payload.new as { status: string };
+          if (order.status === "DELIVERED") {
+            setOrderDelivered(true);
+            setShowRating(true);
+          }
+        }
+      )
+      .subscribe();
+
+    return () => { supabase.removeChannel(channel); };
+  }, [supabase, orderId]);
+
+  // ─── Helpers ──────────────────────────────────────────────────────────────
+
+  const toggleFilter = useCallback((filter: DietFilter) => {
+    setActiveFilters((prev) => {
+      const next = new Set(prev);
+      if (next.has(filter)) next.delete(filter);
+      else next.add(filter);
+      return next;
+    });
+  }, []);
+
+  const isOutOfStock = useCallback(
+    (item: MenuItemFull): boolean => {
+      const qty = stockMap[item.id];
+      return qty !== null && qty !== undefined && qty <= 0;
+    },
+    [stockMap]
+  );
+
+  const isHiddenByFilter = useCallback(
+    (item: MenuItemFull): boolean => {
+      for (const filter of activeFilters) {
+        if (item[filter]) return true;
+      }
+      return false;
+    },
+    [activeFilters]
+  );
+
+  const cartTotal = cart.reduce((sum, ci) => {
+    const base = Number(ci.menuItem.price) * ci.quantity;
+    const extras = ci.customizations.reduce((s, c) => s + c.extraCost * ci.quantity, 0);
+    return sum + base + extras;
+  }, 0);
+
+  const cartCount = cart.reduce((s, ci) => s + ci.quantity, 0);
+
+  // ─── Enviar pedido ─────────────────────────────────────────────────────────
+
+  async function handleSubmitOrder(generalNotes: string) {
+    if (cart.length === 0) return;
+    setOrderStatus("submitting");
+
+    try {
+      const result = await submitOrder({
+        tableId: table.id,
+        restaurantId: table.restaurantId,
+        waiterId: assignedWaiter?.id ?? null,
+        sessionId: sessionIdRef.current,
+        notes: generalNotes,
+        items: cart.map((ci) => ({
+          menuItemId: ci.menuItem.id,
+          quantity: ci.quantity,
+          unitPrice: Number(ci.menuItem.price),
+          notes: ci.notes,
+          customizations: ci.customizations,
+        })),
+      });
+
+      if (result.error) throw new Error(result.error);
+
+      setOrderId(result.orderId!);
+      setOrderStatus("success");
+      dispatchCart({ type: "CLEAR" });
+      setCartOpen(false);
+    } catch {
+      setOrderStatus("error");
+    }
+  }
+
+  // ─── UI ───────────────────────────────────────────────────────────────────
+
+  const filteredCategories =
+    activeCategory === "all"
+      ? categories
+      : categories.filter((c) => c.id === activeCategory);
+
+  const DIET_FILTERS: { key: DietFilter; label: string; emoji: string }[] = [
+    { key: "containsPork", label: "Porco", emoji: "" },
+    { key: "containsGluten", label: "Glúten", emoji: "" },
+    { key: "containsDairy", label: "Lacticínios", emoji: "" },
+    { key: "containsSeafood", label: "Marisco", emoji: "" },
+    { key: "containsNuts", label: "Frutos secos", emoji: "" },
+  ];
+
+  if (showRating && orderId && assignedWaiter) {
+    return (
+      <RatingForm
+        orderId={orderId}
+        waiter={assignedWaiter}
+        sessionId={sessionIdRef.current}
+        tableNumber={table.number}
+        onDone={() => setShowRating(false)}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-white text-gray-800">
+      {/* ── Header ── */}
+      <header className="sticky top-0 z-50 bg-gray-100 backdrop-blur border-b border-gray-200 px-4 py-3 flex items-center justify-between">
+        <div>
+          <h1 className="font-serif text-lg text-gray-800 leading-tight">
+            {restaurant.name}
+          </h1>
+          <p className="text-xs text-gray-600">Mesa {table.number}</p>
+        </div>
+        <button
+          onClick={() => setCartOpen(true)}
+          className="relative bg-blue-500 text-white rounded-full px-4 py-2 text-sm font-bold flex items-center gap-2 active:scale-95 transition-transform hover:bg-blue-600"
+        >
+          Pedido
+          {cartCount > 0 && (
+            <span className="bg-white text-blue-500 rounded-full w-5 h-5 flex items-center justify-center text-xs font-black">
+              {cartCount}
+            </span>
+          )}
+        </button>
+      </header>
+
+      {/* ── Filtros dietéticos ── */}
+      <div className="px-4 pt-4">
+        <p className="text-[10px] uppercase tracking-widest text-gray-600 mb-2">
+          Remover da lista (alergias)
+        </p>
+        <div className="flex flex-wrap gap-2">
+          {DIET_FILTERS.map(({ key, label, emoji }) => (
+            <button
+              key={key}
+              onClick={() => toggleFilter(key)}
+              className={`px-3 py-1.5 rounded-full text-xs border transition-all ${
+                activeFilters.has(key)
+                  ? "bg-red-100 border-red-300 text-red-600 font-semibold"
+                  : "bg-gray-200 border-gray-300 text-gray-600"
+              } hover:bg-gray-300`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* ── Categorias ── */}
+      <div className="flex gap-2 px-4 py-3 overflow-x-auto no-scrollbar">
+        <button
+          onClick={() => setActiveCategory("all")}
+          className={`whitespace-nowrap px-4 py-1.5 rounded-full text-xs border transition-all ${
+            activeCategory === "all"
+              ? "bg-blue-500 border-blue-500 text-white font-bold"
+              : "bg-gray-200 border-gray-300 text-gray-600"
+          } hover:bg-gray-300`}
+        >
+          Tudo
+        </button>
+        {categories.map((cat) => (
+          <button
+            key={cat.id}
+            onClick={() => setActiveCategory(cat.id)}
+            className={`whitespace-nowrap px-4 py-1.5 rounded-full text-xs border transition-all ${
+              activeCategory === cat.id
+                ? "bg-blue-500 border-blue-500 text-white font-bold"
+                : "bg-gray-200 border-gray-300 text-gray-600"
+            } hover:bg-gray-300`}
+          >
+            {cat.name}
+          </button>
+        ))}
+      </div>
+
+      {/* ── Menu ── */}
+      <main className="pb-28">
+        {filteredCategories.map((category) => (
+          <section key={category.id} className="mb-2">
+            <h2 className="font-serif text-xl px-4 py-3 text-gray-800 flex items-center gap-2 after:flex-1 after:h-px after:bg-gray-200">
+              {category.name}
+            </h2>
+            <div className="flex flex-col gap-2 px-4">
+              {category.items.map((item) => {
+                const hidden = isHiddenByFilter(item);
+                if (hidden) return null;
+                const outOfStock = isOutOfStock(item);
+                const subs: SubstitutionWithDetails[] = [];
+                for (const ing of item.ingredients) {
+                  const key = `${item.id}:${ing.ingredientId}`;
+                  if (subsMap[key]) subs.push(...subsMap[key]);
+                }
+
+                return (
+                  <MenuItemCard
+                    key={item.id}
+                    item={item}
+                    substitutions={subs}
+                    outOfStock={outOfStock}
+                    currentStock={stockMap[item.id]}
+                    onAddToCart={(cartItem) =>
+                      dispatchCart({ type: "ADD", item: cartItem })
+                    }
+                  />
+                );
+              })}
+            </div>
+          </section>
+        ))}
+      </main>
+
+      {/* ── Order Status Banner ── */}
+      {orderStatus === "success" && !orderDelivered && (
+        <div className="fixed bottom-20 left-4 right-4 bg-green-100 border border-green-300 rounded-2xl p-4 text-center z-40">
+          <p className="text-green-600 font-semibold text-sm">
+            Pedido enviado! A aguardar preparação...
+          </p>
+        </div>
+      )}
+
+      {/* ── Lista de Pedidos ── */}
+      <div className="p-4 bg-gray-100 rounded-t-3xl mt-4">
+        <h2 className="font-serif text-xl mb-3 text-gray-800">Status dos Pedidos</h2>
+        {orders.length === 0 ? (
+          <p className="text-gray-600 text-sm">Nenhum pedido encontrado.</p>
+        ) : (
+          orders.map((order) => (
+            <div key={order.id} className="bg-white border border-gray-200 rounded-xl p-4 mb-3">
+              <p className="text-sm font-semibold text-gray-800">Pedido ID: {order.id}</p>
+              <p className="text-xs text-gray-600">Status: {order.status}</p>
+            </div>
+          ))
+        )}
+      </div>
+
+      {/* ── Cart Sheet ── */}
+      <CartSheet
+        open={cartOpen}
+        onClose={() => setCartOpen(false)}
+        cart={cart}
+        total={cartTotal}
+        onRemove={(key) => dispatchCart({ type: "REMOVE", cartKey: key })}
+        onUpdateQty={(key, qty) =>
+          dispatchCart({ type: "UPDATE_QTY", cartKey: key, quantity: qty })
+        }
+        onSubmit={handleSubmitOrder}
+        submitting={orderStatus === "submitting"}
+      />
+    </div>
+  );
+}"use client";
+// =============================================================================
+// app/(public)/menu/[tableSlug]/menu-item-card.tsx
+// Card do item com modal de personalização (remover/substituir ingredientes)
+// =============================================================================
+
+import { useState } from "react";
+import Image from "next/image";
+import { v4 as uuidv4 } from "uuid"; // Adicione este import
+import type {
+  CartItem,
+  CartItemCustomization,
+  IngredientWithDetails,
+  MenuItemFull,
+  SubstitutionWithDetails,
+} from "./menu-client";
+
+interface Props {
+  item: MenuItemFull;
+  substitutions: SubstitutionWithDetails[];
+  outOfStock: boolean;
+  currentStock: number | null;
+  onAddToCart: (item: CartItem) => void;
+}
+
+export function MenuItemCard({
+  item,
+  substitutions,
+  outOfStock,
+  currentStock,
+  onAddToCart,
+}: Props) {
+  const [modalOpen, setModalOpen] = useState(false);
+  const [quantity, setQuantity] = useState(1);
+  const [customizations, setCustomizations] = useState<
+    Record<string, CartItemCustomization>
+  >({});
+  const [notes, setNotes] = useState("");
+
+  // Agrupar substituições por ingredientId para acesso rápido
+  const subsByIngredient: Record<string, SubstitutionWithDetails[]> = {};
+  for (const sub of substitutions) {
+    subsByIngredient[sub.ingredientId] = [
+      ...(subsByIngredient[sub.ingredientId] ?? []),
+      sub,
+    ];
+  }
+
+  function handleRemove(ing: IngredientWithDetails) {
+    setCustomizations((prev) => {
+      const next = { ...prev };
+      if (next[ing.ingredientId]?.type === "REMOVE") {
+        delete next[ing.ingredientId];
+      } else {
+        next[ing.ingredientId] = {
+          ingredientId: ing.ingredientId,
+          ingredientName: ing.ingredient.name,
+          type: "REMOVE",
+          extraCost: 0,
+        };
+      }
+      return next;
+    });
+  }
+
+  function handleSubstitute(
+    ing: IngredientWithDetails,
+    sub: SubstitutionWithDetails | null
+  ) {
+    setCustomizations((prev) => {
+      const next = { ...prev };
+      if (!sub) {
+        delete next[ing.ingredientId];
+      } else {
+        next[ing.ingredientId] = {
+          ingredientId: ing.ingredientId,
+          ingredientName: ing.ingredient.name,
+          type: "SUBSTITUTE",
+          substituteId: sub.substituteId,
+          substituteName: sub.substitute.name,
+          extraCost: Number(sub.extraCost),
+        };
+      }
+      return next;
+    });
+  }
+
+  function handleAddToCart() {
+    const cartItem: CartItem = {
+      menuItem: item,
+      quantity,
+      customizations: Object.values(customizations),
+      notes: notes || undefined,
+      cartKey: uuidv4(),  // Alterado para uuidv4()
+    };
+    onAddToCart(cartItem);
+    setModalOpen(false);
+    // Reset
+    setQuantity(1);
+    setCustomizations({});
+    setNotes("");
+  }
+
+  const hasCustomizableIngredients =
+    item.ingredients.some((i) => i.isRemovable) ||
+    substitutions.length > 0;
+
+  const extraCost = Object.values(customizations).reduce(
+    (s, c) => s + c.extraCost,
+    0
+  );
+
+  const currentCust = Object.values(customizations);
+
+  return (
+    <>
+      {/* ── Card ── */}
+      <div
+        className={`bg-gray-50 border border-gray-200 rounded-2xl overflow-hidden flex transition-opacity ${
+          outOfStock ? "opacity-55" : ""
+        }`}
+      >
+        {/* Imagem */}
+        {item.imageUrl ? (
+          <div className="relative w-24 h-24 flex-shrink-0 bg-gray-200">
+            <Image
+              src={item.imageUrl}
+              alt={item.name}
+              fill
+              className="object-cover"
+              sizes="96px"
+            />
+          </div>
+        ) : (
+          <div className="w-24 h-24 flex-shrink-0 bg-gray-100 flex items-center justify-center text-4xl">
+            ""
+          </div>
+        )}
+
+        {/* Info */}
+        <div className="flex-1 p-3 flex flex-col justify-between">
+          <div>
+            <div className="flex items-start justify-between gap-2">
+              <p className="text-sm font-semibold text-gray-800 leading-tight">{item.name}</p>
+              <p className="text-sm font-bold text-blue-500 whitespace-nowrap">
+                {Number(item.price).toFixed(2)} MT
+              </p>
+            </div>
+            {item.description && (
+              <p className="text-[11px] text-gray-600 mt-1 leading-snug line-clamp-2">
+                {item.description}
+              </p>
+            )}
+
+            {/* Mods aplicadas */}
+            {currentCust.length > 0 && (
+              <div className="flex flex-wrap gap-1 mt-1.5">
+                {currentCust.map((c) => (
+                  <span
+                    key={c.ingredientId}
+                    className="text-[10px] px-2 py-0.5 rounded-full bg-blue-100 border border-blue-300 text-blue-600"
+                  >
+                    {c.type === "REMOVE"
+                      ? `Sem ${c.ingredientName}`
+                      : `${c.ingredientName} → ${c.substituteName}`}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between mt-2 gap-2">
+            {outOfStock ? (
+              <span className="text-[10px] font-bold bg-red-100 text-red-600 px-3 py-1 rounded-full">
+                ESGOTADO
+              </span>
+            ) : (
+              <>
+                {hasCustomizableIngredients ? (
+                  <button
+                    onClick={() => setModalOpen(true)}
+                    className="text-xs text-blue-600 border border-blue-300 px-3 py-1.5 rounded-full font-medium hover:bg-blue-100 transition-colors"
+                  >
+                    Personalizar
+                  </button>
+                ) : (
+                  <div />
+                )}
+                <button
+                  onClick={() => {
+                    if (hasCustomizableIngredients) {
+                      setModalOpen(true);
+                    } else {
+                      onAddToCart({
+                        menuItem: item,
+                        quantity: 1,
+                        customizations: [],
+                        cartKey: uuidv4(),  // Alterado para uuidv4()
+                      });
+                    }
+                  }}
+                  className="bg-blue-500 text-white text-xs font-bold px-3 py-1.5 rounded-full active:scale-95 transition-transform hover:bg-blue-600"
+                >
+                  + Adicionar
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* ── Modal de personalização ── */}
+      {modalOpen && (
+        <div className="fixed inset-0 z-50 flex items-end">
+          {/* Overlay */}
+          <div
+            className="absolute inset-0 bg-black/70"
+            onClick={() => setModalOpen(false)}
+          />
+
+          {/* Sheet */}
+          <div className="relative w-full bg-white border-t border-gray-200 rounded-t-3xl p-5 max-h-[85vh] overflow-y-auto">
+            {/* Handle */}
+            <div className="w-10 h-1 bg-gray-300 rounded-full mx-auto mb-4" />
+
+            <div className="flex items-start justify-between mb-4">
+              <div>
+                <h3 className="font-serif text-xl text-gray-800">{item.name}</h3>
+                <p className="text-blue-500 font-bold">
+                  {(Number(item.price) + extraCost).toFixed(2)} MT
+                  {extraCost > 0 && (
+                    <span className="text-xs text-gray-600 ml-1">
+                      (+{extraCost.toFixed(2)} extras)
+                    </span>
+                  )}
+                </p>
+              </div>
+              {/* Quantidade */}
+              <div className="flex items-center gap-3">
+                <button
+                  onClick={() => setQuantity((q) => Math.max(1, q - 1))}
+                  className="w-8 h-8 rounded-full border border-blue-300 text-blue-600 flex items-center justify-center text-lg font-bold hover:bg-blue-100"
+                >
+                  −
+                </button>
+                <span className="font-bold text-lg w-5 text-center text-gray-800">{quantity}</span>
+                <button
+                  onClick={() => setQuantity((q) => q + 1)}
+                  className="w-8 h-8 rounded-full border border-blue-300 text-blue-600 flex items-center justify-center text-lg font-bold hover:bg-blue-100"
+                >
+                  +
+                </button>
+              </div>
+            </div>
+
+            {/* Ingredientes */}
+            {item.ingredients.length > 0 && (
+              <div className="mb-4">
+                <p className="text-[10px] uppercase tracking-widest text-gray-600 mb-3">
+                  Personalizar ingredientes
+                </p>
+                <div className="flex flex-col gap-2">
+                  {item.ingredients.map((ingRow) => {
+                    const cust = customizations[ingRow.ingredientId];
+                    const availSubs = subsByIngredient[ingRow.ingredientId] ?? [];
+                    const isRemoved = cust?.type === "REMOVE";
+                    const isSubbed = cust?.type === "SUBSTITUTE";
+
+                    return (
+                      <div
+                        key={ingRow.id}
+                        className={`flex items-start gap-3 p-3 rounded-xl border transition-colors ${
+                          isRemoved
+                            ? "bg-red-100 border-red-300"
+                            : isSubbed
+                            ? "bg-green-100 border-green-300"
+                            : "bg-gray-100 border-gray-200"
+                        }`}
+                      >
+                        <span className="text-lg mt-0.5">
+                          {ingRow.ingredient.name}
+                        </span>
+                        <div className="flex-1">
+                          <p
+                            className={`text-sm font-medium text-gray-800 ${
+                              isRemoved ? "line-through text-gray-600" : ""
+                            }`}
+                          >
+                            {ingRow.ingredient.name}
+                          </p>
+                          {isSubbed && (
+                            <p className="text-xs text-green-600 font-semibold mt-0.5">
+                              → {cust.substituteName}
+                            </p>
+                          )}
+
+                          {/* Dropdown de substituição */}
+                          {availSubs.length > 0 && !isRemoved && (
+                            <select
+                              className="mt-2 w-full bg-gray-200 border border-gray-300 rounded-lg text-xs px-2 py-1.5 text-gray-700 outline-none hover:border-blue-300 focus:border-blue-500"
+                              value={cust?.substituteId ?? ""}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                if (!val) {
+                                  handleSubstitute(ingRow, null);
+                                } else {
+                                  const chosen = availSubs.find(
+                                    (s) => s.substituteId === val
+                                  );
+                                  handleSubstitute(ingRow, chosen ?? null);
+                                }
+                              }}
+                            >
+                              <option value="">Substituir por...</option>
+                              {availSubs.map((sub) => (
+                                <option key={sub.id} value={sub.substituteId}>
+                                  {sub.substitute.name}
+                                  {Number(sub.extraCost) > 0
+                                    ? ` (+${Number(sub.extraCost).toFixed(2)} MT)`
+                                    : ""}
+                                </option>
+                              ))}
+                            </select>
+                          )}
+                        </div>
+
+                        {/* Botão Remover */}
+                        {ingRow.isRemovable && !isSubbed && (
+                          <button
+                            onClick={() => handleRemove(ingRow)}
+                            className={`text-xs px-2.5 py-1 rounded-full border font-semibold transition-colors mt-0.5 ${
+                              isRemoved
+                                ? "bg-red-300 border-red-400 text-red-600"
+                                : "border-gray-300 text-gray-600 hover:border-red-400 hover:text-red-600"
+                            } hover:bg-red-100`}
+                          >
+                            {isRemoved ? "Repor" : "Remover"}
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Notas */}
+            <div className="mb-5">
+              <p className="text-[10px] uppercase tracking-widest text-gray-600 mb-2">
+                Observações
+              </p>
+              <textarea
+                className="w-full bg-gray-100 border border-gray-300 rounded-xl p-3 text-sm text-gray-800 placeholder:text-gray-600 outline-none resize-none focus:border-blue-500 transition-colors"
+                rows={2}
+                placeholder="ex: bem passado, sem sal..."
+                value={notes}
+                onChange={(e) => setNotes(e.target.value)}
+              />
+            </div>
+
+            {/* CTA */}
+            <button
+              onClick={handleAddToCart}
+              className="w-full bg-blue-500 text-white font-bold py-4 rounded-2xl text-base active:scale-[0.99] transition-transform hover:bg-blue-600"
+            >
+              Adicionar ao pedido —{" "}
+              {((Number(item.price) + extraCost) * quantity).toFixed(2)} MT
+            </button>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}import { notFound } from "next/navigation";
+import { prisma } from "@/lib/prisma";
+import { MenuClient } from "./menu-client";
+
+interface Props {
+  params: { tableSlug: string };
+}
+
+// Carregar menu completo no servidor (SSR)
+async function getMenuData(tableSlug: string) {
+  const table = await prisma.table.findUnique({
+    where: { slug: tableSlug, isActive: true },
+    include: {
+      restaurant: true,
+      assignments: {
+        include: {
+          waiter: { select: { id: true, name: true, avatarUrl: true } },
+        },
+      },
+    },
+  });
+
+  if (!table) return null;
+
+  const categories = await prisma.menuCategory.findMany({
+    where: { restaurantId: table.restaurantId, isActive: true },
+    orderBy: { position: "asc" },
+    include: {
+      items: {
+        where: { isActive: true },
+        orderBy: { position: "asc" },
+        include: {
+          stock: true,
+          ingredients: {
+            include: { ingredient: true },
+          },
+        },
+      },
+    },
+  });
+
+  // Converter Decimals em categorias e items
+  const categoriesWithPlainDecimals = categories.map(category => ({
+    ...category,
+    items: category.items.map(item => ({
+      ...item,
+      price: item.price.toNumber(),  // Converter Decimal para number
+      stock: item.stock ? {
+        ...item.stock,
+        // Se stock tiver Decimal, converter aqui (ex: quantity: item.stock.quantity.toNumber())
+      } : null,
+      ingredients: item.ingredients.map(ing => ({
+        ...ing,
+        // Se ingredients tiver Decimal, converter
+      })),
+    })),
+  }));
+
+  // Carregar opções de substituição para todos os itens em batch
+  const itemIds = categories.flatMap((c) => c.items.map((i) => i.id));
+  const substitutions = await prisma.substitutionOption.findMany({
+    where: { menuItemId: { in: itemIds } },
+    include: { ingredient: true, substitute: true },
+  });
+
+  // Converter Decimals em substitutions
+  const substitutionsWithPlainDecimals = substitutions.map(sub => ({
+    ...sub,
+    extraCost: sub.extraCost.toNumber(),  // Converter Decimal para number
+    ingredient: sub.ingredient,
+    substitute: sub.substitute,
+  }));
+
+  // Agrupar substituições por itemId+ingredientId para acesso rápido
+  const subsMap: Record<string, typeof substitutionsWithPlainDecimals> = {};
+  for (const sub of substitutionsWithPlainDecimals) {
+    const key = `${sub.menuItemId}:${sub.ingredientId}`;
+    subsMap[key] = [...(subsMap[key] ?? []), sub];
+  }
+
+  return { table, categories: categoriesWithPlainDecimals, subsMap };
+}
+
+export default async function MenuPage({ params }: Props) {
+  const data = await getMenuData(params.tableSlug);
+
+  if (!data) notFound();
+
+  const { table, categories, subsMap } = data;
+
+  // Garçom atribuído à mesa (se houver)
+  const assignedWaiter = table.assignments[0]?.waiter ?? null;
+
+  return (
+    <MenuClient
+      table={table}
+      restaurant={table.restaurant}
+      categories={categories}
+      subsMap={subsMap}
+      assignedWaiter={assignedWaiter}
+    />
+  );
+}
+
+// Regenerar a cada 60s (stock pode mudar) — ISR
+export const revalidate = 60;Type 'Record<string, { extraCost: number; ingredient: { id: string; name: string; emoji: string | null; }; substitute: { id: string; name: string; emoji: string | null; }; id: string; menuItemId: string; ingredientId: string; substituteId: string; }[]>' is not assignable to type 'Record<string, SubstitutionWithDetails[]>'.
+  'string' index signatures are incompatible.
+    Type '{ extraCost: number; ingredient: { id: string; name: string; emoji: string | null; }; substitute: { id: string; name: string; emoji: string | null; }; id: string; menuItemId: string; ingredientId: string; substituteId: string; }[]' is not assignable to type 'SubstitutionWithDetails[]'.
+      Type '{ extraCost: number; ingredient: { id: string; name: string; emoji: string | null; }; substitute: { id: string; name: string; emoji: string | null; }; id: string; menuItemId: string; ingredientId: string; substituteId: string; }' is not assignable to type 'SubstitutionWithDetails'.
+        Type '{ extraCost: number; ingredient: { id: string; name: string; emoji: string | null; }; substitute: { id: string; name: string; emoji: string | null; }; id: string; menuItemId: string; ingredientId: string; substituteId: string; }' is not assignable to type '{ id: string; menuItemId: string; ingredientId: string; substituteId: string; extraCost: Decimal; }'.
+          Types of property 'extraCost' are incompatible.
+            Type 'number' is not assignable to type 'Decimal'.Type 'Record<string, { extraCost: number; ingredient: { id: string; name: string; emoji: string | null; }; substitute: { id: string; name: string; emoji: string | null; }; id: string; menuItemId: string; ingredientId: string; substituteId: string; }[]>' is not assignable to type 'Record<string, SubstitutionWithDetails[]>'.
+  'string' index signatures are incompatible.
+    Type '{ extraCost: number; ingredient: { id: string; name: string; emoji: string | null; }; substitute: { id: string; name: string; emoji: string | null; }; id: string; menuItemId: string; ingredientId: string; substituteId: string; }[]' is not assignable to type 'SubstitutionWithDetails[]'.
+      Type '{ extraCost: number; ingredient: { id: string; name: string; emoji: string | null; }; substitute: { id: string; name: string; emoji: string | null; }; id: string; menuItemId: string; ingredientId: string; substituteId: string; }' is not assignable to type 'SubstitutionWithDetails'.
+        Type '{ extraCost: number; ingredient: { id: string; name: string; emoji: string | null; }; substitute: { id: string; name: string; emoji: string | null; }; id: string; menuItemId: string; ingredientId: string; substituteId: string; }' is not assignable to type '{ id: string; menuItemId: string; ingredientId: string; substituteId: string; extraCost: Decimal; }'.
+          Types of property 'extraCost' are incompatible.
+            Type 'number' is not assignable to type 'Decimal'."use client";
+// =============================================================================
+// app/(public)/menu/[tableSlug]/rating-form.tsx
+// Formulário de avaliação do garçom — mostrado após pedido entregue
+// =============================================================================
+
+import { useState } from "react";
+import Image from "next/image";
+import { submitRating } from "./actions";
+
+const POS_TAGS = [
+  "Muito atencioso",
+  "Rápido a servir",
+  "Conhece bem o menu",
+  "Simpático",
+  "Proactivo",
+  "Boa apresentação",
+  "Recomendou bem",
+];
+const NEG_TAGS = [
+  "Demorou muito",
+  "Esqueceu itens",
+  "Pouco simpático",
+  "Pedido errado",
+  "Difícil de encontrar",
+  "Não conhecia o menu",
+];
+
+const STAR_LABELS = ["", "Muito mau", "Fraco", "Aceitável", "Bom", "Excelente!"];
+
+interface Props {
+  orderId: string;
+  waiter: { id: string; name: string; avatarUrl: string | null };
+  sessionId: string;
+  tableNumber: number;
+  onDone: () => void;
+}
+
+export function RatingForm({ orderId, waiter, sessionId, tableNumber, onDone }: Props) {
+  const [overall, setOverall] = useState(0);
+  const [cats, setCats] = useState({ speed: 0, kindness: 0, accuracy: 0, knowledge: 0 });
+  const [posTags, setPosTags] = useState<Set<string>>(new Set());
+  const [negTags, setNegTags] = useState<Set<string>>(new Set());
+  const [comment, setComment] = useState("");
+  const [status, setStatus] = useState<"idle" | "submitting" | "done">("idle");
+
+  function toggleTag(tag: string, set: "pos" | "neg") {
+    const setter = set === "pos" ? setPosTags : setNegTags;
+    setter((prev) => {
+      const next = new Set(prev);
+      if (next.has(tag)) next.delete(tag);
+      else next.add(tag);
+      return next;
+    });
+  }
+
+  async function handleSubmit() {
+    if (overall === 0) return;
+    setStatus("submitting");
+
+    const res = await submitRating({
+      orderId,
+      waiterId: waiter.id,
+      sessionId,
+      overall,
+      speed: cats.speed || undefined,
+      kindness: cats.kindness || undefined,
+      accuracy: cats.accuracy || undefined,
+      knowledge: cats.knowledge || undefined,
+      comment: comment || undefined,
+      positiveTags: [...posTags],
+      negativeTags: [...negTags],
+    });
+
+    if (res.success) setStatus("done");
+    else setStatus("idle");
+  }
+
+  if (status === "done") {
+    return (
+      <div className="min-h-screen bg-white flex flex-col items-center justify-center p-6 text-center">
+        <div className="text-7xl mb-6 animate-bounce"></div>
+        <h2 className="font-serif text-3xl text-gray-800 mb-3">Obrigado!</h2>
+        <p className="text-gray-600 text-sm leading-relaxed max-w-xs">
+          A sua avaliação ajuda a melhorar o serviço e motiva a nossa equipa.
+        </p>
+        <div className="text-3xl mt-6 tracking-widest text-gray-800">
+          {"⭐".repeat(overall)}{"☆".repeat(5 - overall)}
+        </div>
+        <button
+          onClick={onDone}
+          className="mt-8 px-6 py-3 rounded-full border border-gray-300 text-gray-800 text-sm hover:bg-gray-100"
+        >
+          ← Voltar ao menu
+        </button>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-white text-gray-800">
+      {/* Top gradient */}
+      <div className="h-40 bg-gradient-to-b from-gray-100 to-transparent flex flex-col items-center justify-end pb-5">
+        <h1 className="font-serif text-2xl text-gray-800">Sabores do Mar</h1>
+        <p className="text-xs text-gray-600 mt-1">Como foi a sua experiência?</p>
+      </div>
+
+      <div className="px-5 pb-20 max-w-lg mx-auto">
+        {/* Mesa */}
+        <div className="inline-flex items-center gap-2 bg-gray-100 border border-gray-300 rounded-full px-4 py-1.5 text-xs text-gray-800 mb-5">
+          Mesa {tableNumber}
+        </div>
+
+        {/* Card do garçom */}
+        <div className="bg-gray-50 border border-gray-200 rounded-2xl p-5 flex items-center gap-4 mb-4">
+          {waiter.avatarUrl ? (
+            <div className="relative w-14 h-14 rounded-full overflow-hidden flex-shrink-0">
+              <Image src={waiter.avatarUrl} alt={waiter.name} fill className="object-cover" />
+            </div>
+          ) : (
+            <div className="w-14 h-14 rounded-full bg-gray-200 border-2 border-gray-300 flex items-center justify-center text-2xl flex-shrink-0">
+              
+            </div>
+          )}
+          <div>
+            <p className="font-serif text-xl text-gray-800">{waiter.name}</p>
+            <p className="text-xs text-gray-600 mt-1">Empregado de mesa</p>
+            <div className="flex items-center gap-1.5 mt-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
+              <span className="text-[10px] text-green-600 font-semibold">Em serviço</span>
+            </div>
+          </div>
+        </div>
+
+        {/* Estrelas gerais */}
+        <div className="bg-gray-50 border border-gray-200 rounded-2xl p-5 mb-3">
+          <p className="text-[10px] uppercase tracking-widest text-gray-600 mb-4">
+            Classificação geral
+          </p>
+          <div className="flex justify-center gap-3 mb-2">
+            {[1, 2, 3, 4, 5].map((n) => (
+              <button
+                key={n}
+                onClick={() => setOverall(n)}
+                className={`text-4xl transition-all active:scale-125 ${
+                  n <= overall ? "grayscale-0" : "grayscale brightness-50"
+                }`}
+              >
+                ⭐
+              </button>
+            ))}
+          </div>
+          <p className="text-center text-sm text-gray-600 min-h-5">
+            {STAR_LABELS[overall] || "Toque numa estrela para avaliar"}
+          </p>
+        </div>
+
+        {/* Categorias */}
+        <div className="bg-gray-50 border border-gray-200 rounded-2xl p-5 mb-3">
+          <p className="text-[10px] uppercase tracking-widest text-gray-600 mb-4">
+            Avaliar por categoria
+          </p>
+          {(
+            [
+              { key: "speed", label: "Rapidez" },
+              { key: "kindness", label: "Simpatia" },
+              { key: "accuracy", label: "Precisão" },
+              { key: "knowledge", label: "Conhecimento" },
+            ] as const
+          ).map(({ key, label }) => (
+            <div key={key} className="flex items-center gap-3 mb-3">
+              <span className="text-xs text-gray-600 w-28 flex-shrink-0">{label}</span>
+              <div className="flex gap-1">
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <button
+                    key={n}
+                    onClick={() => setCats((prev) => ({ ...prev, [key]: n }))}
+                    className={`text-lg transition-all ${
+                      n <= cats[key] ? "grayscale-0" : "grayscale brightness-50"
+                    }`}
+                  >
+                    ⭐
+                  </button>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        {/* Tags positivas */}
+        <div className="bg-gray-50 border border-gray-200 rounded-2xl p-5 mb-3">
+          <p className="text-[10px] uppercase tracking-widest text-gray-600 mb-3">
+            O que correu bem?
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {POS_TAGS.map((tag) => (
+              <button
+                key={tag}
+                onClick={() => toggleTag(tag, "pos")}
+                className={`px-3 py-1.5 rounded-full text-xs border transition-all ${
+                  posTags.has(tag)
+                    ? "bg-green-100 border-green-300 text-green-600"
+                    : "bg-gray-200 border-gray-300 text-gray-600"
+                } hover:bg-gray-300`}
+              >
+                {tag}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Tags negativas */}
+        <div className="bg-gray-50 border border-gray-200 rounded-2xl p-5 mb-3">
+          <p className="text-[10px] uppercase tracking-widest text-gray-600 mb-3">
+            O que pode melhorar?
+          </p>
+          <div className="flex flex-wrap gap-2">
+            {NEG_TAGS.map((tag) => (
+              <button
+                key={tag}
+                onClick={() => toggleTag(tag, "neg")}
+                className={`px-3 py-1.5 rounded-full text-xs border transition-all ${
+                  negTags.has(tag)
+                    ? "bg-red-100 border-red-300 text-red-600"
+                    : "bg-gray-200 border-gray-300 text-gray-600"
+                } hover:bg-gray-300`}
+              >
+                {tag}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {/* Comentário */}
+        <div className="bg-gray-50 border border-gray-200 rounded-2xl p-5 mb-5">
+          <p className="text-[10px] uppercase tracking-widest text-gray-600 mb-3">
+            Comentário (opcional)
+          </p>
+          <textarea
+            className="w-full bg-gray-100 border border-gray-300 rounded-xl p-3 text-sm text-gray-800 placeholder:text-gray-600 outline-none resize-none focus:border-blue-500"
+            rows={3}
+            placeholder="Diga-nos mais sobre a sua experiência..."
+            value={comment}
+            onChange={(e) => setComment(e.target.value)}
+          />
+        </div>
+
+        <button
+          disabled={overall === 0 || status === "submitting"}
+          onClick={handleSubmit}
+          className="w-full bg-gradient-to-r from-blue-500 to-blue-400 text-white font-bold py-4 rounded-2xl text-base disabled:opacity-40 active:scale-[0.99] transition-transform hover:bg-blue-600"
+        >
+          {status === "submitting" ? "A guardar..." : "Enviar avaliação"}
+        </button>
+      </div>
+    </div>
+  );
+}"use server";
+// =============================================================================
+// app/(waiter)/dashboard/actions.ts
+// Server Actions do garçom
+// =============================================================================
+
+import { prisma } from "@/lib/prisma";
+import { requireWaiter } from "@/lib/auth";
+import { revalidatePath } from "next/cache";
+import type { OrderStatus } from "@prisma/client";
+
+// ─── Atualizar status do pedido ───────────────────────────────────────────────
+
+export async function updateOrderStatus(input: {
+  orderId: string;
+  status: OrderStatus;
+  waiterId: string;
+}): Promise<{ success?: boolean; error?: string }> {
+  try {
+    const profile = await requireWaiter();
+
+    const order = await prisma.order.findUnique({
+      where: { id: input.orderId },
+      include: {
+        table: {
+          include: {
+            assignments: true,
+          },
+        },
+      },
+    });
+
+    if (!order) return { error: "Pedido não encontrado" };
+
+    // Verificar permissão: garçom só actualiza as suas mesas
+    if (profile.role !== "ADMIN") {
+      const waiter = await prisma.waiter.findUnique({
+        where: { profileId: profile.id },
+        include: { assignments: true },
+      });
+
+      if (waiter && waiter.assignments.length > 0) {
+        const assignedTableIds = waiter.assignments.map((a) => a.tableId);
+        if (!assignedTableIds.includes(order.tableId)) {
+          return { error: "Sem permissão para esta mesa" };
+        }
+      }
+    }
+
+    const updateData: Record<string, unknown> = {
+      status: input.status,
+      waiterId: input.waiterId,
+    };
+
+    if (input.status === "DELIVERED") {
+      updateData.deliveredAt = new Date();
+    }
+
+    await prisma.order.update({
+      where: { id: input.orderId },
+      data: updateData,
+    });
+
+    revalidatePath("/waiter/dashboard");
+    return { success: true };
+  } catch (error) {
+    console.error("[updateOrderStatus]", error);
+    return { error: "Erro ao actualizar pedido" };
+  }
+}
+// =============================================================================
+// app/(waiter)/dashboard/page.tsx
+// Dashboard do garçom — Server Component + Client para Realtime
+// =============================================================================
+
+import { getCurrentWaiter } from "@/lib/auth";
+import { prisma } from "@/lib/prisma";
+import { WaiterDashboardClient } from "./waiter-dashboard-client";
+
+export default async function WaiterDashboardPage() {
+  // Guard — redireciona se não for garçom/admin
+  const waiter = await getCurrentWaiter();
+
+  // Determinar quais mesas este garçom atende
+  const assignedTableIds =
+    waiter.assignments.length > 0
+      ? waiter.assignments.map((a) => a.tableId)
+      : null; // null = todas as mesas
+
+  // Pedidos recentes (últimas 12h) para estado inicial
+  const whereClause =
+    assignedTableIds !== null
+      ? { tableId: { in: assignedTableIds } }
+      : {};
+
+  const orders = await prisma.order.findMany({
+    where: {
+      ...whereClause,
+      restaurantId: waiter.restaurantId,
+      createdAt: {
+        gte: new Date(Date.now() - 12 * 60 * 60 * 1000),
+      },
+    },
+    include: {
+      table: true,
+      items: {
+        include: {
+          menuItem: { select: { name: true, price: true } },
+          customizations: {
+            include: {
+              ingredient: { select: { name: true } },
+            },
+          },
+        },
+      },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+
+  // Estatísticas de rating
+  const ratingStats = await prisma.rating.aggregate({
+    where: { waiterId: waiter.id },
+    _avg: {
+      overall: true,
+      speed: true,
+      kindness: true,
+      accuracy: true,
+      knowledge: true,
+    },
+    _count: true,
+  });
+
+  const recentRatings = await prisma.rating.findMany({
+    where: { waiterId: waiter.id },
+    orderBy: { createdAt: "desc" },
+    take: 5,
+    include: {
+      order: { select: { table: { select: { number: true } } } },
+    },
+  });
+
+  return (
+    <WaiterDashboardClient
+      waiter={{
+        id: waiter.id,
+        name: waiter.name,
+        avatarUrl: waiter.avatarUrl,
+      }}
+      initialOrders={orders}
+      restaurantId={waiter.restaurantId}
+      assignedTableIds={assignedTableIds}
+      ratingStats={{
+        avg: ratingStats._avg.overall ?? 0,
+        count: ratingStats._count,
+        categories: {
+          speed: ratingStats._avg.speed ?? 0,
+          kindness: ratingStats._avg.kindness ?? 0,
+          accuracy: ratingStats._avg.accuracy ?? 0,
+          knowledge: ratingStats._avg.knowledge ?? 0,
+        },
+      }}
+      recentRatings={recentRatings}
+    />
+  );
+}"use client";
+// =============================================================================
+// app/(waiter)/dashboard/waiter-dashboard-client.tsx
+// Dashboard interactivo do garçom com Realtime
+// =============================================================================
+
+import { useEffect, useState, useCallback } from "react";
+import { getSupabaseClient } from "@/lib/supabase/client";
+import { updateOrderStatus } from "./actions";
+import type { OrderStatus } from "@prisma/client";
+
+// ─── Tipos (simplificados para o cliente) ─────────────────────────────────────
+
+interface OrderItemCustomization {
+  ingredient: { name: string };
+  substituteIngredientId: string | null;
+  type: string;
+}
+interface OrderItemFull {
+  id: string;
+  menuItem: { name: string; price: unknown };
+  quantity: number;
+  notes: string | null;
+  customizations: OrderItemCustomization[];
+}
+interface OrderFull {
+  id: string;
+  status: OrderStatus;
+  notes: string | null;
+  totalAmount: unknown;
+  createdAt: string | Date;
+  table: { number: number };
+  items: OrderItemFull[];
+}
+interface RatingStats {
+  avg: number;
+  count: number;
+  categories: { speed: number; kindness: number; accuracy: number; knowledge: number };
+}
+interface RecentRating {
+  id: string;
+  overall: number;
+  comment: string | null;
+  positiveTags: string[];
+  negativeTags: string[];
+  createdAt: Date;
+  order: { table: { number: number } };
+}
+
+interface Props {
+  waiter: { id: string; name: string; avatarUrl: string | null };
+  initialOrders: OrderFull[];
+  restaurantId: string;
+  assignedTableIds: string[] | null;
+  ratingStats: RatingStats;
+  recentRatings: RecentRating[];
+}
+
+// ─── Status config ─────────────────────────────────────────────────────────────
+
+const STATUS_CONFIG: Record<
+  OrderStatus,
+  { label: string; color: string; nextStatus: OrderStatus | null; nextLabel: string }
+> = {
+  PENDING:   { label: "A aguardar", color: "border-orange-300 bg-orange-100",  nextStatus: "ACCEPTED",  nextLabel: "Aceitar" },
+  ACCEPTED:  { label: "Aceite",     color: "border-blue-300 bg-blue-100",       nextStatus: "PREPARING", nextLabel: "Preparar" },
+  PREPARING: { label: "A preparar", color: "border-blue-300 bg-blue-100",       nextStatus: "READY",     nextLabel: "Pronto" },
+  READY:     { label: "Pronto",     color: "border-yellow-300 bg-yellow-100",   nextStatus: "DELIVERED", nextLabel: "Entregue" },
+  DELIVERED: { label: "Entregue",   color: "border-green-300 bg-green-100",     nextStatus: null,        nextLabel: "" },
+  CANCELLED: { label: "Cancelado",  color: "border-red-300 bg-red-100",         nextStatus: null,        nextLabel: "" },
+};
+
+// ─── Componente ────────────────────────────────────────────────────────────────
+
+export function WaiterDashboardClient({
+  waiter,
+  initialOrders,
+  restaurantId,
+  assignedTableIds,
+  ratingStats,
+  recentRatings,
+}: Props) {
+  const supabase = getSupabaseClient();
+  const [orders, setOrders] = useState<OrderFull[]>(initialOrders);
+  const [filter, setFilter] = useState<"active" | "all">("active");
+  const [updatingId, setUpdatingId] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"orders" | "ratings">("orders");
+
+  // ─── Realtime: novos pedidos + mudanças de status ──────────────────────────
+  useEffect(() => {
+    // Filtro para mesas atribuídas (ou todas)
+    const tableFilter =
+      assignedTableIds !== null
+        ? `table_id=in.(${assignedTableIds.join(",")})`
+        : `restaurant_id=eq.${restaurantId}`;
+
+    const channel = supabase
+      .channel(`waiter-orders:${waiter.id}`)
+      .on(
+        "postgres_changes",
+        {
+          event: "INSERT",
+          schema: "public",
+          table: "orders",
+          filter: tableFilter,
+        },
+        async (payload) => {
+          // Novo pedido — ir buscar completo
+          const newOrderId = (payload.new as { id: string }).id;
+          const res = await fetch(`/api/orders/${newOrderId}`);
+          if (res.ok) {
+            const order = await res.json();
+            setOrders((prev) => [order, ...prev]);
+          }
+        }
+      )
+      .on(
+        "postgres_changes",
+        {
+          event: "UPDATE",
+          schema: "public",
+          table: "orders",
+          filter: tableFilter,
+        },
+        (payload) => {
+          const updated = payload.new as { id: string; status: OrderStatus };
+          setOrders((prev) =>
+            prev.map((o) =>
+              o.id === updated.id ? { ...o, status: updated.status } : o
+            )
+          );
+        }
+      )
+      .subscribe();
+
+    return () => { supabase.removeChannel(channel); };
+  }, [supabase, waiter.id, restaurantId, assignedTableIds]);
+
+  // ─── Actualizar status ─────────────────────────────────────────────────────
+  const handleUpdateStatus = useCallback(
+    async (orderId: string, newStatus: OrderStatus) => {
+      setUpdatingId(orderId);
+      // Optimistic update
+      setOrders((prev) =>
+        prev.map((o) => (o.id === orderId ? { ...o, status: newStatus } : o))
+      );
+      const res = await updateOrderStatus({ orderId, status: newStatus, waiterId: waiter.id });
+      if (res.error) {
+        // Reverter
+        setOrders((prev) =>
+          prev.map((o) =>
+            o.id === orderId ? { ...o, status: "PENDING" } : o
+          )
+        );
+        alert(res.error);
+      }
+      setUpdatingId(null);
+    },
+    [waiter.id]
+  );
+
+  // ─── Filtered orders ───────────────────────────────────────────────────────
+  const displayOrders =
+    filter === "active"
+      ? orders.filter((o) => !["DELIVERED", "CANCELLED"].includes(o.status))
+      : orders;
+
+  // ─── Stats ─────────────────────────────────────────────────────────────────
+  const pendingCount = orders.filter((o) => o.status === "PENDING").length;
+  const preparingCount = orders.filter((o) =>
+    ["ACCEPTED", "PREPARING", "READY"].includes(o.status)
+  ).length;
+
+  return (
+    <div className="min-h-screen bg-white text-gray-800">
+      {/* ── Header ── */}
+      <header className="sticky top-0 z-20 bg-gray-100 backdrop-blur border-b border-gray-200 px-4 py-3 flex items-center justify-between">
+        <div>
+          <h1 className="font-serif text-lg text-gray-800">Painel do Garçom</h1>
+          <p className="text-xs text-gray-600">Olá, {waiter.name}</p>
+        </div>
+        <div className="flex items-center gap-1.5 bg-green-100 border border-green-300 rounded-full px-3 py-1.5 text-xs text-green-600">
+          <span className="w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
+          Ao vivo
+        </div>
+      </header>
+
+      {/* ── Stats ── */}
+      <div className="flex gap-3 px-4 py-4 overflow-x-auto no-scrollbar">
+        {[
+          { n: pendingCount, l: "A aguardar", c: "text-orange-600" },
+          { n: preparingCount, l: "Em preparo", c: "text-blue-600" },
+          { n: orders.filter((o) => o.status === "DELIVERED").length, l: "Entregues", c: "text-green-600" },
+          { n: ratingStats.avg ? ratingStats.avg.toFixed(1) : "—", l: "Rating médio", c: "text-blue-500" },
+        ].map(({ n, l, c }) => (
+          <div key={l} className="flex-shrink-0 bg-gray-50 border border-gray-200 rounded-2xl px-4 py-3 min-w-[90px] text-center">
+            <p className={`text-2xl font-bold ${c}`}>{n}</p>
+            <p className="text-[10px] text-gray-600 mt-0.5">{l}</p>
+          </div>
+        ))}
+      </div>
+
+      {/* ── Tabs ── */}
+      <div className="flex border-b border-gray-200 px-4">
+        {(["orders", "ratings"] as const).map((tab) => (
+          <button
+            key={tab}
+            onClick={() => setActiveTab(tab)}
+            className={`py-3 px-4 text-sm font-medium border-b-2 transition-colors ${
+              activeTab === tab
+                ? "border-blue-500 text-blue-600"
+                : "border-transparent text-gray-600"
+            }`}
+          >
+            {tab === "orders" ? "Pedidos" : "As minhas avaliações"}
+          </button>
+        ))}
+      </div>
+
+      {/* ── PEDIDOS ── */}
+      {activeTab === "orders" && (
+        <div className="p-4">
+          {/* Sub-filtro */}
+          <div className="flex gap-2 mb-4">
+            {(["active", "all"] as const).map((f) => (
+              <button
+                key={f}
+                onClick={() => setFilter(f)}
+                className={`px-3 py-1.5 rounded-full text-xs border transition-all ${
+                  filter === f
+                    ? "bg-blue-500 border-blue-500 text-white font-bold"
+                    : "bg-gray-200 border-gray-300 text-gray-600"
+                } hover:bg-gray-300`}
+              >
+                {f === "active" ? "Activos" : "Todos"}
+              </button>
+            ))}
+          </div>
+
+          {displayOrders.length === 0 ? (
+            <div className="text-center py-16 text-gray-600">
+              <div className="text-5xl mb-3"></div>
+              <p>Nenhum pedido{filter === "active" ? " activo" : ""}</p>
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3">
+              {displayOrders.map((order) => {
+                const cfg = STATUS_CONFIG[order.status];
+                return (
+                  <div
+                    key={order.id}
+                    className={`bg-gray-50 border rounded-2xl overflow-hidden ${cfg.color}`}
+                  >
+                    {/* Order header */}
+                    <div className="flex items-center justify-between px-4 py-3 border-b border-gray-200">
+                      <div>
+                        <p className="font-serif text-lg text-gray-800">Mesa {order.table.number}</p>
+                        <p className="text-[10px] text-gray-600">
+                          {" "}
+                          {new Date(order.createdAt).toLocaleTimeString("pt-PT", {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}{" "}
+                          · {order.items.length} item(s)
+                        </p>
+                      </div>
+                      <span className="text-xs font-semibold text-gray-700 bg-gray-200 px-2.5 py-1 rounded-full">
+                        {cfg.label}
+                      </span>
+                    </div>
+
+                    {/* Items */}
+                    <div className="px-4 py-2">
+                      {order.items.map((item) => (
+                        <div key={item.id} className="py-1.5 border-b border-gray-200 last:border-0">
+                          <div className="flex justify-between text-sm text-gray-800">
+                            <span>
+                              <span className="text-blue-500 font-bold">{item.quantity}×</span>{" "}
+                              {item.menuItem.name}
+                            </span>
+                            <span className="text-gray-600 text-xs">
+                              {(Number(item.menuItem.price) * item.quantity).toFixed(2)} MT
+                            </span>
+                          </div>
+                          {item.customizations.map((c, i) => (
+                            <p key={i} className="text-[10px] text-orange-600 pl-5">
+                              {c.type === "REMOVE"
+                                ? `Sem ${c.ingredient.name}`
+                                : `${c.ingredient.name} → substituído`}
+                            </p>
+                          ))}
+                          {item.notes && (
+                            <p className="text-[10px] text-gray-600 pl-5 italic">{item.notes}</p>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+
+                    {order.notes && (
+                      <div className="mx-4 mb-2 px-3 py-2 bg-blue-100 border border-blue-300 rounded-xl text-xs text-blue-600">
+                        {order.notes}
+                      </div>
+                    )}
+
+                    {/* Footer */}
+                    <div className="flex items-center justify-between px-4 py-3 border-t border-gray-200">
+                      <p className="font-bold text-blue-500 text-sm">
+                        {Number(order.totalAmount).toFixed(2)} MT
+                      </p>
+                      <div className="flex gap-2">
+                        {order.status !== "DELIVERED" && order.status !== "CANCELLED" && (
+                          <button
+                            onClick={() =>
+                              updateOrderStatus &&
+                              handleUpdateStatus(order.id, cfg.nextStatus!)
+                            }
+                            disabled={!cfg.nextStatus || updatingId === order.id}
+                            className="bg-blue-500 disabled:opacity-40 text-white text-xs font-bold px-4 py-2 rounded-full active:scale-95 transition-transform hover:bg-blue-600"
+                          >
+                            {updatingId === order.id ? "..." : cfg.nextLabel}
+                          </button>
+                        )}
+                        {order.status !== "DELIVERED" && (
+                          <button
+                            onClick={() => handleUpdateStatus(order.id, "CANCELLED")}
+                            className="border border-red-300 text-red-600 text-xs px-3 py-2 rounded-full hover:bg-red-100"
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── RATINGS ── */}
+      {activeTab === "ratings" && (
+        <div className="p-4">
+          {/* Resumo */}
+          <div className="bg-gray-50 border border-gray-200 rounded-2xl p-5 mb-4">
+            <div className="flex items-center justify-between mb-4">
+              <div>
+                <p className="font-serif text-3xl text-blue-500">
+                  {ratingStats.avg ? ratingStats.avg.toFixed(1) : "—"}
+                </p>
+                <p className="text-xs text-gray-600 mt-1">
+                  {ratingStats.count} avaliação{ratingStats.count !== 1 ? "s" : ""}
+                </p>
+              </div>
+              <p className="text-3xl text-gray-800">
+                {"⭐".repeat(Math.round(ratingStats.avg))}
+                {"☆".repeat(5 - Math.round(ratingStats.avg))}
+              </p>
+            </div>
+
+            {/* Barras por categoria */}
+            {(
+              [
+                { key: "speed", label: "Rapidez" },
+                { key: "kindness", label: "Simpatia" },
+                { key: "accuracy", label: "Precisão" },
+                { key: "knowledge", label: "Conhecimento" },
+              ] as const
+            ).map(({ key, label }) => (
+              <div key={key} className="flex items-center gap-3 mb-2">
+                <span className="text-xs text-gray-600 w-28 flex-shrink-0">{label}</span>
+                <div className="flex-1 h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                  <div
+                    className="h-full bg-gradient-to-r from-blue-500 to-blue-400 rounded-full transition-all"
+                    style={{ width: `${(ratingStats.categories[key] / 5) * 100}%` }}
+                  />
+                </div>
+                <span className="text-xs text-blue-500 w-6 text-right">
+                  {ratingStats.categories[key]
+                    ? ratingStats.categories[key].toFixed(1)
+                    : "—"}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {/* Avaliações recentes */}
+          <p className="text-[10px] uppercase tracking-widest text-gray-600 mb-3">
+            Avaliações recentes
+          </p>
+          {recentRatings.length === 0 ? (
+            <p className="text-center text-gray-600 text-sm py-10">
+              Ainda sem avaliações
+            </p>
+          ) : (
+            <div className="flex flex-col gap-3">
+              {recentRatings.map((r) => (
+                <div
+                  key={r.id}
+                  className="bg-gray-50 border border-gray-200 rounded-xl p-4"
+                >
+                  <div className="flex justify-between items-start mb-2">
+                    <div>
+                      <p className="text-sm font-semibold text-gray-800">Mesa {r.order.table.number}</p>
+                      <p className="text-[10px] text-gray-600">
+                        {new Date(r.createdAt).toLocaleDateString("pt-PT")}
+                      </p>
+                    </div>
+                    <p className="text-base text-gray-800">
+                      {"⭐".repeat(r.overall)}{"☆".repeat(5 - r.overall)}
+                    </p>
+                  </div>
+                  {(r.positiveTags.length > 0 || r.negativeTags.length > 0) && (
+                    <div className="flex flex-wrap gap-1 mb-2">
+                      {r.positiveTags.map((t) => (
+                        <span key={t} className="text-[10px] px-2 py-0.5 rounded-full bg-green-100 border border-green-300 text-green-600">
+                          {t}
+                        </span>
+                      ))}
+                      {r.negativeTags.map((t) => (
+                        <span key={t} className="text-[10px] px-2 py-0.5 rounded-full bg-red-100 border border-red-300 text-red-600">
+                          {t}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {r.comment && (
+                    <p className="text-xs text-gray-600 italic">"{r.comment}"</p>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}This condition will always return true since this function is always defined. Did you mean to call it instead? import { requireWaiter } from "@/lib/auth";
+import Link from "next/link";
+
+export default async function WaiterLayout({ children }: { children: React.ReactNode }) {
+  await requireWaiter();
+
+  return (
+    <div className="min-h-screen bg-white text-gray-800">
+      {children}
+      <nav className="fixed bottom-0 left-0 right-0 bg-gray-100 backdrop-blur border-t border-gray-200 flex justify-around py-2 z-50">
+        <Link href="/waiter/dashboard" className="flex flex-col items-center gap-0.5 px-4 py-1 text-gray-600">
+          <span className="text-xl"></span>
+          <span className="text-[9px]">Pedidos</span>
+        </Link>
+        <Link href="/auth/logout" className="flex flex-col items-center gap-0.5 px-4 py-1 text-gray-600">
+          <span className="text-xl"></span>
+          <span className="text-[9px]">Sair</span>
+        </Link>
+      </nav>
+    </div>
+  );
+} import { NextResponse } from "next/server";
+import { getProfile } from "@/lib/auth";
+
+export async function GET() {
+  const profile = await getProfile();
+  if (!profile) return NextResponse.json(null, { status: 401 });
+  return NextResponse.json(profile);
+}
+ import { NextRequest, NextResponse } from "next/server";
+import { prisma } from "@/lib/prisma";
+import { requireWaiter } from "@/lib/auth";
+
+export async function GET(
+  _req: NextRequest,
+  { params }: { params: { id: string } }
+) {
+  await requireWaiter();
+
+  const order = await prisma.order.findUnique({
+    where: { id: params.id },
+    include: {
+      table: true,
+      items: {
+        include: {
+          menuItem: { select: { name: true, price: true } },
+          customizations: {
+            include: {
+              ingredient: { select: { name: true } },
+            },
+          },
+        },
+      },
+    },
+  });
+
+  if (!order) return NextResponse.json(null, { status: 404 });
+  return NextResponse.json(order);
+}
+import { NextResponse, type NextRequest } from "next/server";
+import { createClient } from "@/lib/supabase/server";
+
+export async function GET(req: NextRequest) {
+  const { searchParams, origin } = new URL(req.url);
+  const code = searchParams.get("code");
+  const next = searchParams.get("next") ?? "/";
+
+  if (code) {
+    const supabase = createClient();
+    await supabase.auth.exchangeCodeForSession(code);
+  }
+
+  return NextResponse.redirect(`${origin}${next}`);
+}
+"use client";
+
+import { useState } from "react";
+import { getSupabaseClient } from "@/lib/supabase/client";
+import { useRouter } from "next/navigation";
+
+export default function LoginPage() {
+  const supabase = getSupabaseClient();
+  const router = useRouter();
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  async function handleLogin() {
+    setLoading(true);
+    setError("");
+
+    const { error: authError } = await supabase.auth.signInWithPassword({
+      email,
+      password,
+    });
+
+    if (authError) {
+      setError("Email ou password incorrectos");
+      setLoading(false);
+      return;
+    }
+
+    // Redirecionar conforme o role
+    const profile = await fetch("/api/me").then((r) => r.json());
+    if (profile?.role === "ADMIN") router.push("/admin");
+    else router.push("/dashboard");
+  }
+
+  return (
+    <div className="min-h-screen bg-[#0C0B09] flex items-center justify-center p-4">
+      <div className="w-full max-w-sm bg-[#161410] border border-white/[0.07] rounded-3xl p-8">
+        <h1 className="font-serif text-2xl text-amber-400 text-center mb-1">
+          QR Menu
+        </h1>
+        <p className="text-xs text-stone-500 text-center mb-8">Portal de staff</p>
+
+        <div className="space-y-3">
+          <input
+            type="email"
+            placeholder="Email"
+            value={email}
+            onChange={(e) => setEmail(e.target.value)}
+            className="w-full bg-stone-800 border border-white/[0.08] rounded-xl px-4 py-3 text-sm text-stone-200 placeholder:text-stone-600 outline-none focus:border-amber-700/40"
+          />
+          <input
+            type="password"
+            placeholder="Password"
+            value={password}
+            onChange={(e) => setPassword(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && handleLogin()}
+            className="w-full bg-stone-800 border border-white/[0.08] rounded-xl px-4 py-3 text-sm text-stone-200 placeholder:text-stone-600 outline-none focus:border-amber-700/40"
+          />
+          {error && <p className="text-xs text-red-400 text-center">{error}</p>}
+          <button
+            onClick={handleLogin}
+            disabled={loading}
+            className="w-full bg-amber-500 text-stone-900 font-bold py-3 rounded-xl text-sm disabled:opacity-50"
+          >
+            {loading ? "A entrar..." : "Entrar"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+import { NextResponse } from "next/server";
+import { createClient } from "@/lib/supabase/server";
+
+export async function GET() {
+  const supabase = createClient();
+  await supabase.auth.signOut();
+  return NextResponse.redirect(new URL("/auth/login", process.env.NEXT_PUBLIC_APP_URL!));
+}
+import Link from "next/link";
+
+export default function UnauthorizedPage() {
+  return (
+    <div className="min-h-screen bg-[#0C0B09] flex items-center justify-center p-4 text-center">
+      <div>
+        <div className="text-6xl mb-4">🚫</div>
+        <h1 className="text-xl font-bold text-stone-200 mb-2">Sem permissão</h1>
+        <p className="text-stone-500 text-sm mb-6">Não tens acesso a esta página.</p>
+        <Link
+          href="/auth/login"
+          className="px-6 py-3 bg-amber-500 text-stone-900 font-bold rounded-xl text-sm"
+        >
+          Voltar ao login
+        </Link>
+      </div>
+    </div>
+  );
+}
+import type { Metadata } from "next";
+import { Inter } from "next/font/google";
+import "./globals.css";
+
+const inter = Inter({ subsets: ["latin"] });
+
+export const metadata: Metadata = {
+  title: "Menu Digital | QR Restaurant",
+  description: "Sistema de menu digital via QR code",
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="pt">
+      <body className={inter.className}>{children}</body>
+    </html>
+  );
+}
+import { redirect } from "next/navigation";
+import { getProfile } from "@/lib/auth";
+
+export default async function HomePage() {
+  const profile = await getProfile();
+
+  if (!profile) redirect("/auth/login");
+  if (profile.role === "ADMIN") redirect("/admin");
+  redirect("/waiter/dashboard");
+}
+// =============================================================================
+// lib/supabase/client.ts
+// Cliente Supabase para Client Components (browser)
+// Singleton para evitar múltiplas instâncias
+// =============================================================================
+
+import { createBrowserClient } from "@supabase/ssr";
+import type { Database } from "@/types/supabase";
+
+let client: ReturnType<typeof createBrowserClient<Database>> | null = null;
+
+export function getSupabaseClient() {
+  if (!client) {
+    client = createBrowserClient<Database>(
+      process.env.NEXT_PUBLIC_SUPABASE_URL!,
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+    );
+  }
+  return client;
+}
+// =============================================================================
+// lib/supabase/server.ts
+// Cliente Supabase para Server Components e Server Actions
+// Usa cookies do Next.js para manter sessão
+// =============================================================================
+
+import { createServerClient, type CookieOptions } from "@supabase/ssr";
+import { cookies } from "next/headers";
+import type { Database } from "@/types/supabase"; // gerado por: supabase gen types typescript
+
+export function createClient() {
+  const cookieStore = cookies();
+
+  return createServerClient<Database>(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        get(name: string) {
+          return cookieStore.get(name)?.value;
+        },
+        set(name: string, value: string, options: CookieOptions) {
+          try {
+            cookieStore.set({ name, value, ...options });
+          } catch {
+            // Server Component — não consegue fazer set mas a sessão já existe
+          }
+        },
+        remove(name: string, options: CookieOptions) {
+          try {
+            cookieStore.set({ name, value: "", ...options });
+          } catch {}
+        },
+      },
+    }
+  );
+}
+
+// Cliente com chave de SERVICE ROLE — apenas para operações admin internas
+// NUNCA expor no cliente!
+export function createAdminClient() {
+  return createServerClient<Database>(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.SUPABASE_SERVICE_ROLE_KEY!, // server-only
+    {
+      cookies: {
+        get: () => undefined,
+        set: () => {},
+        remove: () => {},
+      },
+    }
+  );
+}
+// =============================================================================
+// lib/supabase/server.ts
+// Cliente Supabase para Server Components e Server Actions
+// Usa cookies do Next.js para manter sessão
+// =============================================================================
+
+import { createServerClient, type CookieOptions } from "@supabase/ssr";
+import { cookies } from "next/headers";
+import type { Database } from "@/types/supabase"; // gerado por: supabase gen types typescript
+
+export function createClient() {
+  const cookieStore = cookies();
+
+  return createServerClient<Database>(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!,
+    {
+      cookies: {
+        async get(name: string) {
+          return (await cookieStore).get(name)?.value;
+        },
+        async set(name: string, value: string, options: CookieOptions) {
+          try {
+            (await cookieStore).set({ name, value, ...options });
+          } catch {
+            // Server Component — não consegue fazer set mas a sessão já existe
+          }
+        },
+        async remove(name: string, options: CookieOptions) {
+          try {
+            (await cookieStore).set({ name, value: "", ...options });
+          } catch {}
+        },
+      },
+    }
+  );
+}
+
+// Cliente com chave de SERVICE ROLE — apenas para operações admin internas
+// NUNCA expor no cliente!
+export function createAdminClient() {
+  return createServerClient<Database>(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.SUPABASE_SERVICE_ROLE_KEY!, // server-only
+    {
+      cookies: {
+        get: () => undefined,
+        set: () => {},
+        remove: () => {},
+      },
+    }
+  );
+}
+// =============================================================================
+// lib/auth.ts
+// Helpers de autenticação e autorização para Server Components/Actions
+// =============================================================================
+
+import { redirect } from "next/navigation";
+import { createClient } from "@/lib/supabase/server";
+import { prisma } from "@/lib/prisma";
+import type { Role } from "@prisma/client";
+
+// ─── Obter utilizador autenticado ─────────────────────────────────────────────
+
+export async function getAuthUser() {
+  const supabase = createClient();
+  const {
+    data: { user },
+    error,
+  } = await supabase.auth.getUser();
+
+  if (error || !user) return null;
+  return user;
+}
+
+// ─── Obter profile com role ────────────────────────────────────────────────────
+
+export async function getProfile() {
+  const user = await getAuthUser();
+  if (!user) return null;
+
+  const profile = await prisma.profile.findUnique({
+    where: { id: user.id },
+  });
+
+  return profile;
+}
+
+// ─── Guards de protecção ──────────────────────────────────────────────────────
+
+/** Redireciona para /login se não autenticado */
+export async function requireAuth() {
+  const user = await getAuthUser();
+  if (!user) redirect("/auth/login");
+  return user;
+}
+
+/** Requer role específico — redireciona se não tiver permissão */
+export async function requireRole(role: Role) {
+  const profile = await getProfile();
+
+  if (!profile) redirect("/auth/login");
+
+  if (profile.role !== role && profile.role !== "ADMIN") {
+    redirect("/unauthorized");
+  }
+
+  return profile;
+}
+
+/** Específico para admin */
+export async function requireAdmin() {
+  return requireRole("ADMIN");
+}
+
+/** Específico para garçom (ou admin) */
+export async function requireWaiter() {
+  const profile = await getProfile();
+  if (!profile) redirect("/auth/login");
+  if (profile.role !== "WAITER" && profile.role !== "ADMIN") {
+    redirect("/unauthorized");
+  }
+  return profile;
+}
+
+// ─── Obter waiter a partir do profile autenticado ────────────────────────────
+
+export async function getCurrentWaiter() {
+  const profile = await requireWaiter();
+
+  const waiter = await prisma.waiter.findUnique({
+    where: { profileId: profile.id },
+    include: {
+      assignments: {
+        include: { table: true },
+      },
+    },
+  });
+
+  if (!waiter) redirect("/unauthorized");
+  return waiter;
+}
+
+// ─── Criar/sincronizar profile após signup ───────────────────────────────────
+// Chamado na callback de auth ou via trigger Supabase
+
+export async function upsertProfile(userId: string, email: string, role: Role = "WAITER") {
+  return prisma.profile.upsert({
+    where: { id: userId },
+    update: {},
+    create: {
+      id: userId,
+      email,
+      role,
+    },
+  });
+}
+// =============================================================================
+// lib/prisma.ts
+// Singleton do Prisma Client para Next.js (evita hot-reload criar N instâncias)
+// =============================================================================
+
+import { PrismaClient } from "@prisma/client";
+
+const globalForPrisma = globalThis as unknown as {
+  prisma: PrismaClient | undefined;
+};
+
+export const prisma =
+  globalForPrisma.prisma ??
+  new PrismaClient({
+    log:
+      process.env.NODE_ENV === "development"
+        ? ["query", "error", "warn"]
+        : ["error"],
+  });
+
+if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = prisma;
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model Profile {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  role      Role     @default(WAITER)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  waiter    Waiter?
+  @@map("profiles")
+}
+
+enum Role {
+  ADMIN
+  WAITER
+}
+
+model Restaurant {
+  id         String         @id @default(cuid())
+  name       String
+  slug       String         @unique
+  logoUrl    String?        @map("logo_url")
+  createdAt  DateTime       @default(now()) @map("created_at")
+  updatedAt  DateTime       @updatedAt @map("updated_at")
+  tables     Table[]
+  categories MenuCategory[]
+  waiters    Waiter[]
+  orders     Order[]
+  @@map("restaurants")
+}
+
+model Table {
+  id           String                  @id @default(cuid())
+  restaurantId String                  @map("restaurant_id")
+  number       Int
+  slug         String                  @unique
+  qrCodeUrl    String?                 @map("qr_code_url")
+  isActive     Boolean                 @default(true) @map("is_active")
+  restaurant   Restaurant              @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  orders       Order[]
+  assignments  WaiterTableAssignment[]
+  @@unique([restaurantId, number])
+  @@map("tables")
+}
+
+model MenuCategory {
+  id           String     @id @default(cuid())
+  restaurantId String     @map("restaurant_id")
+  name         String
+  description  String?
+  position     Int        @default(0)
+  isActive     Boolean    @default(true) @map("is_active")
+  emoji        String?
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  items        MenuItem[]
+  @@map("menu_categories")
+}
+
+model MenuItem {
+  id              String               @id @default(cuid())
+  categoryId      String               @map("category_id")
+  name            String
+  description     String?
+  price           Decimal              @db.Decimal(10, 2)
+  imageUrl        String?              @map("image_url")
+  isActive        Boolean              @default(true) @map("is_active")
+  position        Int                  @default(0)
+  containsPork    Boolean              @default(false) @map("contains_pork")
+  containsGluten  Boolean              @default(false) @map("contains_gluten")
+  containsDairy   Boolean              @default(false) @map("contains_dairy")
+  containsSeafood Boolean              @default(false) @map("contains_seafood")
+  containsNuts    Boolean              @default(false) @map("contains_nuts")
+  isVegetarian    Boolean              @default(false) @map("is_vegetarian")
+  isVegan         Boolean              @default(false) @map("is_vegan")
+  isSpicy         Boolean              @default(false) @map("is_spicy")
+  category        MenuCategory         @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  ingredients     MenuItemIngredient[]
+  stock           Stock?
+  orderItems      OrderItem[]
+  @@map("menu_items")
+}
+
+model Ingredient {
+  id             String               @id @default(cuid())
+  name           String               @unique
+  emoji          String?
+  menuItems      MenuItemIngredient[]
+  substitutions  SubstitutionOption[] @relation("IngredientSubstitutions")
+  substitutedBy  SubstitutionOption[] @relation("SubstituteIngredients")
+  customizations OrderCustomization[]
+  @@map("ingredients")
+}
+
+model MenuItemIngredient {
+  id           String     @id @default(cuid())
+  menuItemId   String     @map("menu_item_id")
+  ingredientId String     @map("ingredient_id")
+  isRemovable  Boolean    @default(true) @map("is_removable")
+  menuItem     MenuItem   @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  ingredient   Ingredient @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+  @@unique([menuItemId, ingredientId])
+  @@map("menu_item_ingredients")
+}
+
+model SubstitutionOption {
+  id           String     @id @default(cuid())
+  menuItemId   String     @map("menu_item_id")
+  ingredientId String     @map("ingredient_id")
+  substituteId String     @map("substitute_id")
+  extraCost    Decimal    @default(0) @db.Decimal(10, 2) @map("extra_cost")
+  ingredient   Ingredient @relation("IngredientSubstitutions", fields: [ingredientId], references: [id])
+  substitute   Ingredient @relation("SubstituteIngredients", fields: [substituteId], references: [id])
+  @@map("substitution_options")
+}
+
+model Stock {
+  id         String   @id @default(cuid())
+  menuItemId String   @unique @map("menu_item_id")
+  quantity   Int      @default(0)
+  trackStock Boolean  @default(false) @map("track_stock")
+  alertAt    Int      @default(5) @map("alert_at")
+  menuItem   MenuItem @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  @@map("stock")
+}
+
+model Waiter {
+  id           String                  @id @default(cuid())
+  profileId    String                  @unique @map("profile_id")
+  restaurantId String                  @map("restaurant_id")
+  name         String
+  avatarUrl    String?                 @map("avatar_url")
+  phone        String?
+  isActive     Boolean                 @default(true) @map("is_active")
+  createdAt    DateTime                @default(now()) @map("created_at")
+  profile      Profile                 @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  restaurant   Restaurant              @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  assignments  WaiterTableAssignment[]
+  orders       Order[]
+  ratings      Rating[]
+  @@map("waiters")
+}
+
+model WaiterTableAssignment {
+  id        String   @id @default(cuid())
+  waiterId  String   @map("waiter_id")
+  tableId   String   @map("table_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  waiter    Waiter   @relation(fields: [waiterId], references: [id], onDelete: Cascade)
+  table     Table    @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  @@unique([waiterId, tableId])
+  @@map("waiter_table_assignments")
+}
+
+model Order {
+  id           String      @id @default(cuid())
+  restaurantId String      @map("restaurant_id")
+  tableId      String      @map("table_id")
+  waiterId     String?     @map("waiter_id")
+  status       OrderStatus @default(PENDING)
+  notes        String?
+  totalAmount  Decimal     @db.Decimal(10, 2) @map("total_amount")
+  sessionId    String?     @map("session_id")
+  createdAt    DateTime    @default(now()) @map("created_at")
+  updatedAt    DateTime    @updatedAt @map("updated_at")
+  deliveredAt  DateTime?   @map("delivered_at")
+  restaurant   Restaurant  @relation(fields: [restaurantId], references: [id])
+  table        Table       @relation(fields: [tableId], references: [id])
+  waiter       Waiter?     @relation(fields: [waiterId], references: [id])
+  items        OrderItem[]
+  rating       Rating?
+  @@map("orders")
+}
+
+enum OrderStatus {
+  PENDING
+  ACCEPTED
+  PREPARING
+  READY
+  DELIVERED
+  CANCELLED
+}
+
+model OrderItem {
+  id             String               @id @default(cuid())
+  orderId        String               @map("order_id")
+  menuItemId     String               @map("menu_item_id")
+  quantity       Int                  @default(1)
+  unitPrice      Decimal              @db.Decimal(10, 2) @map("unit_price")
+  notes          String?
+  order          Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  menuItem       MenuItem             @relation(fields: [menuItemId], references: [id])
+  customizations OrderCustomization[]
+  @@map("order_items")
+}
+
+model OrderCustomization {
+  id                     String            @id @default(cuid())
+  orderItemId            String            @map("order_item_id")
+  ingredientId           String            @map("ingredient_id")
+  substituteIngredientId String?           @map("substitute_ingredient_id")
+  type                   CustomizationType
+  extraCost              Decimal           @default(0) @db.Decimal(10, 2) @map("extra_cost")
+  orderItem              OrderItem         @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  ingredient             Ingredient        @relation(fields: [ingredientId], references: [id])
+  @@map("order_customizations")
+}
+
+enum CustomizationType {
+  REMOVE
+  SUBSTITUTE
+}
+
+model Rating {
+  id           String   @id @default(cuid())
+  orderId      String   @unique @map("order_id")
+  waiterId     String   @map("waiter_id")
+  overall      Int
+  speed        Int?
+  kindness     Int?
+  accuracy     Int?
+  knowledge    Int?
+  comment      String?
+  positiveTags String[] @default([]) @map("positive_tags")
+  negativeTags String[] @default([]) @map("negative_tags")
+  createdAt    DateTime @default(now()) @map("created_at")
+  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  waiter       Waiter   @relation(fields: [waiterId], references: [id])
+  @@map("ratings")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+model Profile {
+  id        String   @id @default(uuid())
+  email     String   @unique
+  role      Role     @default(WAITER)
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+  waiter    Waiter?
+  @@map("profiles")
+}
+
+enum Role {
+  ADMIN
+  WAITER
+}
+
+model Restaurant {
+  id         String         @id @default(cuid())
+  name       String
+  slug       String         @unique
+  logoUrl    String?        @map("logo_url")
+  createdAt  DateTime       @default(now()) @map("created_at")
+  updatedAt  DateTime       @updatedAt @map("updated_at")
+  tables     Table[]
+  categories MenuCategory[]
+  waiters    Waiter[]
+  orders     Order[]
+  @@map("restaurants")
+}
+
+model Table {
+  id           String                  @id @default(cuid())
+  restaurantId String                  @map("restaurant_id")
+  number       Int
+  slug         String                  @unique
+  qrCodeUrl    String?                 @map("qr_code_url")
+  isActive     Boolean                 @default(true) @map("is_active")
+  restaurant   Restaurant              @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  orders       Order[]
+  assignments  WaiterTableAssignment[]
+  @@unique([restaurantId, number])
+  @@map("tables")
+}
+
+model MenuCategory {
+  id           String     @id @default(cuid())
+  restaurantId String     @map("restaurant_id")
+  name         String
+  description  String?
+  position     Int        @default(0)
+  isActive     Boolean    @default(true) @map("is_active")
+  emoji        String?
+  restaurant   Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  items        MenuItem[]
+  @@map("menu_categories")
+}
+
+model MenuItem {
+  id              String               @id @default(cuid())
+  categoryId      String               @map("category_id")
+  name            String
+  description     String?
+  price           Decimal              @db.Decimal(10, 2)
+  imageUrl        String?              @map("image_url")
+  isActive        Boolean              @default(true) @map("is_active")
+  position        Int                  @default(0)
+  containsPork    Boolean              @default(false) @map("contains_pork")
+  containsGluten  Boolean              @default(false) @map("contains_gluten")
+  containsDairy   Boolean              @default(false) @map("contains_dairy")
+  containsSeafood Boolean              @default(false) @map("contains_seafood")
+  containsNuts    Boolean              @default(false) @map("contains_nuts")
+  isVegetarian    Boolean              @default(false) @map("is_vegetarian")
+  isVegan         Boolean              @default(false) @map("is_vegan")
+  isSpicy         Boolean              @default(false) @map("is_spicy")
+  category        MenuCategory         @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+  ingredients     MenuItemIngredient[]
+  stock           Stock?
+  orderItems      OrderItem[]
+  @@map("menu_items")
+}
+
+model Ingredient {
+  id             String               @id @default(cuid())
+  name           String               @unique
+  emoji          String?
+  menuItems      MenuItemIngredient[]
+  substitutions  SubstitutionOption[] @relation("IngredientSubstitutions")
+  substitutedBy  SubstitutionOption[] @relation("SubstituteIngredients")
+  customizations OrderCustomization[]
+  @@map("ingredients")
+}
+
+model MenuItemIngredient {
+  id           String     @id @default(cuid())
+  menuItemId   String     @map("menu_item_id")
+  ingredientId String     @map("ingredient_id")
+  isRemovable  Boolean    @default(true) @map("is_removable")
+  menuItem     MenuItem   @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  ingredient   Ingredient @relation(fields: [ingredientId], references: [id], onDelete: Cascade)
+  @@unique([menuItemId, ingredientId])
+  @@map("menu_item_ingredients")
+}
+
+model SubstitutionOption {
+  id           String     @id @default(cuid())
+  menuItemId   String     @map("menu_item_id")
+  ingredientId String     @map("ingredient_id")
+  substituteId String     @map("substitute_id")
+  extraCost    Decimal    @default(0) @db.Decimal(10, 2) @map("extra_cost")
+  ingredient   Ingredient @relation("IngredientSubstitutions", fields: [ingredientId], references: [id])
+  substitute   Ingredient @relation("SubstituteIngredients", fields: [substituteId], references: [id])
+  @@map("substitution_options")
+}
+
+model Stock {
+  id         String   @id @default(cuid())
+  menuItemId String   @unique @map("menu_item_id")
+  quantity   Int      @default(0)
+  trackStock Boolean  @default(false) @map("track_stock")
+  alertAt    Int      @default(5) @map("alert_at")
+  menuItem   MenuItem @relation(fields: [menuItemId], references: [id], onDelete: Cascade)
+  @@map("stock")
+}
+
+model Waiter {
+  id           String                  @id @default(cuid())
+  profileId    String                  @unique @map("profile_id")
+  restaurantId String                  @map("restaurant_id")
+  name         String
+  avatarUrl    String?                 @map("avatar_url")
+  phone        String?
+  isActive     Boolean                 @default(true) @map("is_active")
+  createdAt    DateTime                @default(now()) @map("created_at")
+  profile      Profile                 @relation(fields: [profileId], references: [id], onDelete: Cascade)
+  restaurant   Restaurant              @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  assignments  WaiterTableAssignment[]
+  orders       Order[]
+  ratings      Rating[]
+  @@map("waiters")
+}
+
+model WaiterTableAssignment {
+  id        String   @id @default(cuid())
+  waiterId  String   @map("waiter_id")
+  tableId   String   @map("table_id")
+  createdAt DateTime @default(now()) @map("created_at")
+  waiter    Waiter   @relation(fields: [waiterId], references: [id], onDelete: Cascade)
+  table     Table    @relation(fields: [tableId], references: [id], onDelete: Cascade)
+  @@unique([waiterId, tableId])
+  @@map("waiter_table_assignments")
+}
+
+model Order {
+  id           String      @id @default(cuid())
+  restaurantId String      @map("restaurant_id")
+  tableId      String      @map("table_id")
+  waiterId     String?     @map("waiter_id")
+  status       OrderStatus @default(PENDING)
+  notes        String?
+  totalAmount  Decimal     @db.Decimal(10, 2) @map("total_amount")
+  sessionId    String?     @map("session_id")
+  createdAt    DateTime    @default(now()) @map("created_at")
+  updatedAt    DateTime    @updatedAt @map("updated_at")
+  deliveredAt  DateTime?   @map("delivered_at")
+  restaurant   Restaurant  @relation(fields: [restaurantId], references: [id])
+  table        Table       @relation(fields: [tableId], references: [id])
+  waiter       Waiter?     @relation(fields: [waiterId], references: [id])
+  items        OrderItem[]
+  rating       Rating?
+  @@map("orders")
+}
+
+enum OrderStatus {
+  PENDING
+  ACCEPTED
+  PREPARING
+  READY
+  DELIVERED
+  CANCELLED
+}
+
+model OrderItem {
+  id             String               @id @default(cuid())
+  orderId        String               @map("order_id")
+  menuItemId     String               @map("menu_item_id")
+  quantity       Int                  @default(1)
+  unitPrice      Decimal              @db.Decimal(10, 2) @map("unit_price")
+  notes          String?
+  order          Order                @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  menuItem       MenuItem             @relation(fields: [menuItemId], references: [id])
+  customizations OrderCustomization[]
+  @@map("order_items")
+}
+
+model OrderCustomization {
+  id                     String            @id @default(cuid())
+  orderItemId            String            @map("order_item_id")
+  ingredientId           String            @map("ingredient_id")
+  substituteIngredientId String?           @map("substitute_ingredient_id")
+  type                   CustomizationType
+  extraCost              Decimal           @default(0) @db.Decimal(10, 2) @map("extra_cost")
+  orderItem              OrderItem         @relation(fields: [orderItemId], references: [id], onDelete: Cascade)
+  ingredient             Ingredient        @relation(fields: [ingredientId], references: [id])
+  @@map("order_customizations")
+}
+
+enum CustomizationType {
+  REMOVE
+  SUBSTITUTE
+}
+
+model Rating {
+  id           String   @id @default(cuid())
+  orderId      String   @unique @map("order_id")
+  waiterId     String   @map("waiter_id")
+  overall      Int
+  speed        Int?
+  kindness     Int?
+  accuracy     Int?
+  knowledge    Int?
+  comment      String?
+  positiveTags String[] @default([]) @map("positive_tags")
+  negativeTags String[] @default([]) @map("negative_tags")
+  createdAt    DateTime @default(now()) @map("created_at")
+  order        Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  waiter       Waiter   @relation(fields: [waiterId], references: [id])
+  @@map("ratings")
+}
+// Este ficheiro é gerado automaticamente pelo Supabase CLI:
+// npx supabase gen types typescript --project-id <id> > types/supabase.ts
+//
+// Por agora usamos um tipo genérico para não bloquear o desenvolvimento.
+
+export type Database = {
+  public: {
+    Tables: Record<string, any>;
+    Views: Record<string, any>;
+    Functions: Record<string, any>;
+    Enums: Record<string, any>;
+  };
+}; admin ver quantas mesas um garcom atendeu  ,mesa dar rating ao garcom que atendeu ,erro de hidration so no siphones upload de imagem para supabase bucket dos itens do menu criar garcom com palavra passe pq aquilo de enviar convite depois eles nao tem como fazer login eu tenho que puder lhes criar e definier palavra passe de cada um  .sao as tarefas para fazeres
